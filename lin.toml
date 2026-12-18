@@ -1,0 +1,9 @@
+[package]
+name = "csv"
+version = "0.1.0"
+entry = "src"
+description = "Pure-Lin RFC 4180 CSV and TSV parser, serializer, and header-mapped record codec."
+description_zh = "纯 Lin 实现的 RFC 4180 CSV/TSV 解析器、序列化器与表头字典映射库。"
+license = "Apache-2.0"
+
+[dependencies]

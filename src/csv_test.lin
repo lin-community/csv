@@ -1,0 +1,448 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+fun ContainsStr(s: String, sub: String) -> Bool {
+	if sub.Len() == 0 { return true }
+	if sub.Len() > s.Len() { return false }
+	var i = 0
+	for i <= s.Len() - sub.Len() {
+		if s.Slice(i, i + sub.Len()) == sub { return true }
+		i += 1
+	}
+	false
+}
+
+fun MakeBomPrefix() -> String {
+	let sb = StringBuilder.New()
+	sb.AppendByte(0xEF as U8)
+	sb.AppendByte(0xBB as U8)
+	sb.AppendByte(0xBF as U8)
+	sb.Build()
+}
+
+fun MustParse(t: ^testing.Test, input: String) -> List[List[String]] {
+	let fallback: List[List[String]] = []
+	match Parse(input) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			fallback
+		}
+	}
+}
+
+fun MustParseWith(t: ^testing.Test, input: String, opts: Options) -> List[List[String]] {
+	let fallback: List[List[String]] = []
+	match ParseWith(input, opts) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			fallback
+		}
+	}
+}
+
+@Test
+fun TestBasicRfc4180AndEmptyFields(t: ^testing.Test) {
+	let empty = MustParse(t, "")
+	t.Equal(empty.Len(), 0)
+
+	// No trailing newline, LF, CRLF, and blank lines skipped
+	let rows1 = MustParse(t, "a,b,c\r\n1,2,3\n\n4,5,6")
+	t.Equal(rows1.Len(), 3)
+	t.Equal(rows1[0][0], "a")
+	t.Equal(rows1[0][2], "c")
+	t.Equal(rows1[1][1], "2")
+	t.Equal(rows1[2][0], "4")
+	t.Equal(rows1[2][2], "6")
+
+	// Trailing newline does not add extra empty row
+	let rowsTrailing = MustParse(t, "x,y\r\n10,20\r\n")
+	t.Equal(rowsTrailing.Len(), 2)
+	t.Equal(rowsTrailing[1][0], "10")
+	t.Equal(rowsTrailing[1][1], "20")
+
+	// Empty fields: middle, leading, trailing, all-empty, and quoted single empty field
+	let emptyFields = MustParse(t, "a,,c\n,b,\n,,\n")
+	t.Equal(emptyFields.Len(), 3)
+	t.Equal(emptyFields[0][0], "a")
+	t.Equal(emptyFields[0][1], "")
+	t.Equal(emptyFields[0][2], "c")
+	t.Equal(emptyFields[1][0], "")
+	t.Equal(emptyFields[1][1], "b")
+	t.Equal(emptyFields[1][2], "")
+	t.Equal(emptyFields[2][0], "")
+	t.Equal(emptyFields[2][1], "")
+	t.Equal(emptyFields[2][2], "")
+
+	// Trailing comma at EOF without newline
+	let eofComma = MustParse(t, "a,b,")
+	t.Equal(eofComma.Len(), 1)
+	t.Equal(eofComma[0].Len(), 3)
+	t.Equal(eofComma[0][2], "")
+
+	// Single quoted empty field
+	let singleEmpty = MustParse(t, "\"\"\n")
+	t.Equal(singleEmpty.Len(), 1)
+	t.Equal(singleEmpty[0].Len(), 1)
+	t.Equal(singleEmpty[0][0], "")
+
+	// UTF-8 multi-byte content
+	let utf8Rows = MustParse(t, "语言,版本\nLin语言,0.1.0\n")
+	t.Equal(utf8Rows.Len(), 2)
+	t.Equal(utf8Rows[0][0], "语言")
+	t.Equal(utf8Rows[1][0], "Lin语言")
+}
+
+@Test
+fun TestQuotedFieldsEscapesAndMultiline(t: ^testing.Test) {
+	let raw = "id,title,notes\n1,\"Hello, \"\"Lin\"\"!\",\"Line 1\nLine 2\"\n2,\"\"\"Quoted\"\"\",\"CRLF 1\r\n#NotAComment\""
+	let rows = MustParseWith(t, raw, Options{ comment: b'#' })
+	t.Equal(rows.Len(), 3)
+	t.Equal(rows[1][1], "Hello, \"Lin\"!")
+	t.Equal(rows[1][2], "Line 1\nLine 2")
+	t.Equal(rows[2][1], "\"Quoted\"")
+	t.Equal(rows[2][2], "CRLF 1\r\n#NotAComment")
+
+	// Escaped quote right before closing quote at EOF
+	let eofEscaped = MustParse(t, "\"a\"\"\"")
+	t.Equal(eofEscaped.Len(), 1)
+	t.Equal(eofEscaped[0][0], "a\"")
+}
+
+@Test
+fun TestUtf8BomAndTrimLeadingSpace(t: ^testing.Test) {
+	let bom = MakeBomPrefix()
+	let bomOnly = MustParse(t, bom)
+	t.Equal(bomOnly.Len(), 0)
+
+	let withBom = MustParse(t, bom + "id,name\n1,alice\n")
+	t.Equal(withBom.Len(), 2)
+	t.Equal(withBom[0][0], "id")
+	t.Equal(withBom[1][1], "alice")
+
+	let trimmed = MustParseWith(t, "a,  \"hello, world\", \tc ,   \n", Options{ trimLeadingSpace: true })
+	t.Equal(trimmed.Len(), 1)
+	t.Equal(trimmed[0].Len(), 4)
+	t.Equal(trimmed[0][0], "a")
+	t.Equal(trimmed[0][1], "hello, world")
+	t.Equal(trimmed[0][2], "c ")
+	t.Equal(trimmed[0][3], "")
+}
+
+@Test
+fun TestTsvCustomDelimitersAndComments(t: ^testing.Test) {
+	let tsvInput = "id\tname\tdesc\n1\tAlice\tHas\ttab\n"
+	if let .Ok(_) = ParseWith(tsvInput, Options.Tsv()) {
+		t.Fail("expected field-count mismatch on unquoted embedded tab")
+	}
+
+	let tsvQuoted = "id\tname\tdesc\n1\tAlice\t\"Has\ttab\"\n2\tBob\tPlain spaces ok\n"
+	let tsvRows = MustParseWith(t, tsvQuoted, Options{ delimiter: b'\t'; trimLeadingSpace: true })
+	t.Equal(tsvRows.Len(), 3)
+	t.Equal(tsvRows[1][2], "Has\ttab")
+	t.Equal(tsvRows[2][2], "Plain spaces ok")
+
+	let tsvFormatted = match FormatWith(tsvRows, Options.Tsv()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(tsvFormatted, tsvQuoted)
+
+	// Semicolon delimiter
+	let semiRows = MustParseWith(t, "k;v\na;\"1;2\"\n", Options{ delimiter: b';' })
+	t.Equal(semiRows.Len(), 2)
+	t.Equal(semiRows[1][1], "1;2")
+
+	// Comment lines with LF, CRLF, inline # in col > 0, and quoted "#1" in col 0
+	let commented = "# Header comment\r\nid,tag\n# Mid comment\n\"#1\",#lin\n2,#csv\n# Trailing EOF comment"
+	let cOpts = Options{ comment: b'#' }
+	let cRows = MustParseWith(t, commented, cOpts)
+	t.Equal(cRows.Len(), 3)
+	t.Equal(cRows[1][0], "#1")
+	t.Equal(cRows[1][1], "#lin")
+	t.Equal(cRows[2][0], "2")
+	t.Equal(cRows[2][1], "#csv")
+
+	// FormatWith auto-quotes column 0 when it starts with opts.comment
+	let cOut = match FormatWith(cRows, cOpts) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(cOut, "id,tag\n\"#1\",#lin\n2,#csv\n")
+}
+
+@Test
+fun TestVariableFieldsAndFieldCountValidation(t: ^testing.Test) {
+	let ragged = "# comment\na,b,c\n1,\"multi\nline\",3\n4,5\n"
+	match ParseWith(ragged, Options{ comment: b'#' }) {
+		.Ok(_) => t.Fail("expected field count error")
+		.Err(e) => {
+			t.Assert(ContainsStr(e, "line 5"), "expected error to point at line 5, got: " + e)
+			t.Assert(ContainsStr(e, "expected 3, got 2"), "expected counts in error, got: " + e)
+		}
+	}
+
+	let varOpts = Options{ allowVariableFields: true; comment: b'#' }
+	let parsed = MustParseWith(t, ragged, varOpts)
+	t.Equal(parsed.Len(), 3)
+	t.Equal(parsed[0].Len(), 3)
+	t.Equal(parsed[1].Len(), 3)
+	t.Equal(parsed[2].Len(), 2)
+
+	let formatted = match FormatWith(parsed, varOpts) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(formatted, "a,b,c\n1,\"multi\nline\",3\n4,5\n")
+}
+
+@Test
+fun TestFormatAndRoundTripEdgeCases(t: ^testing.Test) {
+	let emptyOut = match Format([]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			"bad"
+		}
+	}
+	t.Equal(emptyOut, "")
+
+	// Single-column empty string round-trip
+	let singleEmpty = [[""]]
+	let seCsv = match Format(singleEmpty) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(seCsv, "\"\"\n")
+	let seBack = MustParse(t, seCsv)
+	t.Equal(seBack.Len(), 1)
+	t.Equal(seBack[0].Len(), 1)
+	t.Equal(seBack[0][0], "")
+
+	// Leading/trailing whitespace, quotes, commas, CR, LF, BOM in first cell, and CRLF output
+	let bom = MakeBomPrefix()
+	let tricky = [[bom + "col1", " leading", "trailing ", "\ttab", "a,b"], ["say \"hi\"", "lf\nhere", "crlf\r\nhere", "cr\ronly", ""]]
+	let crlfText = match FormatWith(tricky, Options{ useCrLf: true }) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Assert(ContainsStr(crlfText, "\r\n"), "expected CRLF terminators")
+	let roundTrip = MustParse(t, crlfText)
+	t.Equal(roundTrip.Len(), 2)
+	t.Equal(roundTrip[0][0], bom + "col1")
+	t.Equal(roundTrip[0][1], " leading")
+	t.Equal(roundTrip[0][2], "trailing ")
+	t.Equal(roundTrip[0][3], "\ttab")
+	t.Equal(roundTrip[0][4], "a,b")
+	t.Equal(roundTrip[1][0], "say \"hi\"")
+	t.Equal(roundTrip[1][1], "lf\nhere")
+	t.Equal(roundTrip[1][2], "crlf\r\nhere")
+	t.Equal(roundTrip[1][3], "cr\ronly")
+	t.Equal(roundTrip[1][4], "")
+
+	// Reject invalid options & malformed Format inputs
+	if let .Ok(_) = FormatWith([["a"]], Options{ delimiter: b'"' }) {
+		t.Fail("expected error for '\"' delimiter")
+	}
+	if let .Ok(_) = FormatWith([["a"]], Options{ delimiter: b'\n' }) {
+		t.Fail("expected error for '\\n' delimiter")
+	}
+	if let .Ok(_) = FormatWith([["a"]], Options{ delimiter: b'\r' }) {
+		t.Fail("expected error for '\\r' delimiter")
+	}
+	if let .Ok(_) = FormatWith([["a"]], Options{ delimiter: 0 as U8 }) {
+		t.Fail("expected error for NUL delimiter")
+	}
+	if let .Ok(_) = ParseWith("a,b", Options{ delimiter: 0xFF as U8 }) {
+		t.Fail("expected error for non-ASCII delimiter")
+	}
+	if let .Ok(_) = ParseWith("a,b", Options{ delimiter: b','; comment: b',' }) {
+		t.Fail("expected error when comment matches delimiter")
+	}
+	if let .Ok(_) = Format([["a", "b"], ["1"]]) {
+		t.Fail("expected error on inconsistent row field count in Format")
+	}
+	let zeroColRow: List[String] = []
+	if let .Ok(_) = Format([zeroColRow]) {
+		t.Fail("expected error on 0-column row in Format")
+	}
+}
+
+@Test
+fun TestHeaderMappedRecordTable(t: ^testing.Test) {
+	let emptyTbl = match ParseRecords("") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			RecordTable{ headers: []; rows: [] }
+		}
+	}
+	t.Equal(emptyTbl.headers.Len(), 0)
+	t.Equal(emptyTbl.Len(), 0)
+
+	let headerOnly = match ParseRecords("id,name,role\n") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			RecordTable{ headers: []; rows: [] }
+		}
+	}
+	t.Equal(headerOnly.headers.Len(), 3)
+	t.Equal(headerOnly.Len(), 0)
+
+	let input = "id,name,city\n1,Alice,\"New York, NY\"\n2,Bob,Tokyo\n"
+	let tbl = match ParseRecords(input) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			RecordTable{ headers: []; rows: [] }
+		}
+	}
+	t.Equal(tbl.headers.Len(), 3)
+	t.Equal(tbl.Len(), 2)
+	t.Equal(tbl.Get(0, "name"), "Alice")
+	t.Equal(tbl.Get(0, "city"), "New York, NY")
+	t.Equal(tbl.Get(1, "id"), "2")
+	t.Equal(tbl.GetOr(1, "missing", "N/A"), "N/A")
+	t.Equal(tbl.GetOr(99, "name", "N/A"), "N/A")
+
+	let out = match tbl.Format() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(out, input)
+
+	let tsvOut = match tbl.FormatWith(Options.Tsv()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(tsvOut, "id\tname\tcity\n1\tAlice\tNew York, NY\n2\tBob\tTokyo\n")
+
+	// Missing map keys default to "" and extra map keys are ignored
+	let customRow: Map[String, String] = [:]
+	customRow.Set("id", "3")
+	customRow.Set("extra", "ignored")
+	let customCsv = match FormatRecords(["id", "name"], [customRow]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(customCsv, "id,name\n3,\n")
+
+	// Variable fields in ParseRecordsWith: short rows pad "", extra columns error
+	let shortTbl = match ParseRecordsWith("a,b,c\n1,2\n", Options{ allowVariableFields: true }) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			RecordTable{ headers: []; rows: [] }
+		}
+	}
+	t.Equal(shortTbl.Get(0, "a"), "1")
+	t.Equal(shortTbl.Get(0, "b"), "2")
+	t.Equal(shortTbl.Get(0, "c"), "")
+
+	if let .Ok(_) = ParseRecordsWith("a,b\n1,2,3\n", Options{ allowVariableFields: true }) {
+		t.Fail("expected error when variable data row exceeds header column count")
+	}
+
+	// Duplicate headers rejected
+	if let .Ok(_) = ParseRecords("id,name,id\n1,a,2\n") {
+		t.Fail("expected error on duplicate header column in ParseRecords")
+	}
+	if let .Ok(_) = FormatRecords(["x", "x"], []) {
+		t.Fail("expected error on duplicate header column in FormatRecords")
+	}
+	if let .Ok(_) = FormatRecords([], [customRow]) {
+		t.Fail("expected error when formatting non-empty records with empty headers")
+	}
+	let emptyRecOut = match FormatRecords([], []) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			"bad"
+		}
+	}
+	t.Equal(emptyRecOut, "")
+}
+
+@Test
+fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
+	// 1. Unclosed quote on line 1
+	match Parse("a,\"unclosed") {
+		.Ok(_) => t.Fail("expected unclosed quote error")
+		.Err(e) => {
+			t.Assert(ContainsStr(e, "line 1, column 3"), "expected line 1, column 3 in: " + e)
+		}
+	}
+
+	// 2. Unclosed multiline quote starting on line 2
+	match Parse("""
+		h1,h2
+		1,"multi
+		line
+		""") {
+		.Ok(_) => t.Fail("expected multiline unclosed quote error")
+		.Err(e) => {
+			t.Assert(ContainsStr(e, "line 2, column 3"), "expected start line 2, column 3 in: " + e)
+			t.Assert(ContainsStr(e, "line 3"), "expected EOF line 3 in: " + e)
+		}
+	}
+
+	// 3. Stray quote inside unquoted field
+	match Parse("a,b\nc,d\"e") {
+		.Ok(_) => t.Fail("expected stray quote error")
+		.Err(e) => {
+			t.Assert(ContainsStr(e, "line 2, column 4"), "expected line 2, column 4 in: " + e)
+		}
+	}
+
+	// 4. Unexpected character after closing quote
+	match Parse("a,b\n\"ok\"trailing,2") {
+		.Ok(_) => t.Fail("expected trailing char after closing quote error")
+		.Err(e) => {
+			t.Assert(ContainsStr(e, "line 2, column 5"), "expected line 2, column 5 in: " + e)
+		}
+	}
+
+	// 5. Bare CR outside quoted field
+	match Parse("a,b\rc,d") {
+		.Ok(_) => t.Fail("expected bare carriage return error")
+		.Err(e) => {
+			t.Assert(ContainsStr(e, "line 1, column 4"), "expected line 1, column 4 in: " + e)
+		}
+	}
+
+	// 6. Escaped quote followed immediately by EOF without closing quote
+	match Parse("\"a\"\"") {
+		.Ok(_) => t.Fail("expected unclosed quote after escaped quote at EOF")
+		.Err(e) => {
+			t.Assert(ContainsStr(e, "line 1, column 1"), "expected line 1, column 1 in: " + e)
+		}
+	}
+}
