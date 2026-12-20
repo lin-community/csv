@@ -146,7 +146,6 @@ fun TestTsvCustomDelimitersAndComments(t: ^testing.Test) {
 	t.Equal(tsvRows[2][2], "Plain spaces ok")
 
 	let tsvFormatted = match FormatWith(tsvRows, Options.Tsv()) {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
@@ -201,7 +200,6 @@ fun TestVariableFieldsAndFieldCountValidation(t: ^testing.Test) {
 	t.Equal(parsed[2].Len(), 2)
 
 	let formatted = match FormatWith(parsed, varOpts) {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
@@ -303,7 +301,6 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	t.Equal(emptyTbl.Len(), 0)
 
 	let headerOnly = match ParseRecords("id,name,role\n") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
@@ -331,7 +328,6 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	t.Equal(tbl.GetOr(99, "name", "N/A"), "N/A")
 
 	let out = match tbl.Format() {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
@@ -342,7 +338,6 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	t.Equal(out, input)
 
 	let tsvOut = match tbl.FormatWith(Options.Tsv()) {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
@@ -515,7 +510,6 @@ fun BenchCsvParseAndFormat(b: ^testing.Bench) {
 	let payload = sb.Build()
 
 	b.Run("parse_512_rows", (sb2) => {
-
 		sb2.SetBytes(payload.Len())
 		sb2.Iter(() => {
 			match Parse(payload) {
@@ -527,13 +521,11 @@ fun BenchCsvParseAndFormat(b: ^testing.Bench) {
 	})
 
 	let parsedRows: List[List[String]] = match Parse(payload) {
-
 		.Ok(r) => r
 		.Err(_) => []
 	}
 
 	b.Run("format_512_rows", (sb2) => {
-
 		sb2.SetBytes(payload.Len())
 		sb2.Iter(() => {
 			match Format(parsedRows) {
