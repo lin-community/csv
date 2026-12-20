@@ -146,12 +146,14 @@ fun TestTsvCustomDelimitersAndComments(t: ^testing.Test) {
 	t.Equal(tsvRows[2][2], "Plain spaces ok")
 
 	let tsvFormatted = match FormatWith(tsvRows, Options.Tsv()) {
+
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
 			""
 		}
 	}
+
 	t.Equal(tsvFormatted, tsvQuoted)
 
 	// Semicolon delimiter
@@ -199,12 +201,14 @@ fun TestVariableFieldsAndFieldCountValidation(t: ^testing.Test) {
 	t.Equal(parsed[2].Len(), 2)
 
 	let formatted = match FormatWith(parsed, varOpts) {
+
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
 			""
 		}
 	}
+
 	t.Equal(formatted, "a,b,c\n1,\"multi\nline\",3\n4,5\n")
 }
 
@@ -299,12 +303,14 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	t.Equal(emptyTbl.Len(), 0)
 
 	let headerOnly = match ParseRecords("id,name,role\n") {
+
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
 			RecordTable{ headers: []; rows: [] }
 		}
 	}
+
 	t.Equal(headerOnly.headers.Len(), 3)
 	t.Equal(headerOnly.Len(), 0)
 
@@ -325,21 +331,25 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	t.Equal(tbl.GetOr(99, "name", "N/A"), "N/A")
 
 	let out = match tbl.Format() {
+
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
 			""
 		}
 	}
+
 	t.Equal(out, input)
 
 	let tsvOut = match tbl.FormatWith(Options.Tsv()) {
+
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
 			""
 		}
 	}
+
 	t.Equal(tsvOut, "id\tname\tcity\n1\tAlice\tNew York, NY\n2\tBob\tTokyo\n")
 
 	// Missing map keys default to "" and extra map keys are ignored
@@ -445,4 +455,91 @@ fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
 			t.Assert(ContainsStr(e, "line 1, column 1"), "expected line 1, column 1 in: " + e)
 		}
 	}
+}
+
+@Test
+fun TestLongFieldsCrlfAndColumnCountPolicies(t: ^testing.Test) {
+	// Super-long unquoted and quoted fields (64KB+)
+	let longPlain = "x".Repeat(65536)
+	let longQuoted = "line1\r\n" + "a\"b,".Repeat(4096) + "\nend"
+	let rowsIn = [["id", "plain", "quoted"], ["1", longPlain, longQuoted]]
+	let encoded = match FormatWith(rowsIn, Options{ useCrLf: true }) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	let decoded = MustParse(t, encoded)
+	t.Equal(decoded.Len(), 2)
+	t.Equal(decoded[1][1], longPlain)
+	t.Equal(decoded[1][2], longQuoted)
+
+	// CRLF empty fields in all positions + quoted newlines
+	let crlfEmpty = ",\"\",a\r\n\"line1\r\nline2\",,\r\n\"\",\"a\"\"b\",c\r\n"
+	let parsedCrlf = MustParse(t, crlfEmpty)
+	t.Equal(parsedCrlf.Len(), 3)
+	t.Equal(parsedCrlf[0][0], "")
+	t.Equal(parsedCrlf[0][1], "")
+	t.Equal(parsedCrlf[0][2], "a")
+	t.Equal(parsedCrlf[1][0], "line1\r\nline2")
+	t.Equal(parsedCrlf[1][1], "")
+	t.Equal(parsedCrlf[1][2], "")
+	t.Equal(parsedCrlf[2][0], "")
+	t.Equal(parsedCrlf[2][1], "a\"b")
+	t.Equal(parsedCrlf[2][2], "c")
+
+	// Column-count mismatch policies: too many vs too few columns
+	match Parse("a,b\n1,2,3\n") {
+		.Ok(_) => t.Fail("expected error on row with too many columns")
+		.Err(e) => {
+			t.Assert(ContainsStr(e, "expected 2, got 3"), "unexpected err: " + e)
+		}
+	}
+	let allowed = MustParseWith(t, "a,b\n1,2,3\n4\n", Options{ allowVariableFields: true })
+	t.Equal(allowed.Len(), 3)
+	t.Equal(allowed[1].Len(), 3)
+	t.Equal(allowed[2].Len(), 1)
+}
+
+@Bench
+fun BenchCsvParseAndFormat(b: ^testing.Bench) {
+	let sb = StringBuilder.New()
+	sb.Append("id,name,email,bio,score\n")
+	var i = 0
+	for i < 512 {
+		sb.AppendI64(i)
+		sb.Append(",Alice,alice@example.com,\"Hello, \"\"Lin\"\" user\",98.5\n")
+		i += 1
+	}
+	let payload = sb.Build()
+
+	b.Run("parse_512_rows", (sb2) => {
+
+		sb2.SetBytes(payload.Len())
+		sb2.Iter(() => {
+			match Parse(payload) {
+
+				.Ok(rows) => sb2.Keep(rows.Len())
+				.Err(_) => {}
+			}
+		})
+	})
+
+	let parsedRows: List[List[String]] = match Parse(payload) {
+
+		.Ok(r) => r
+		.Err(_) => []
+	}
+
+	b.Run("format_512_rows", (sb2) => {
+
+		sb2.SetBytes(payload.Len())
+		sb2.Iter(() => {
+			match Format(parsedRows) {
+				.Ok(s) => sb2.Keep(s.Len())
+				.Err(_) => {}
+			}
+		})
+	})
 }
