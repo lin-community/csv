@@ -407,11 +407,7 @@ fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
 	}
 
 	// 2. Unclosed multiline quote starting on line 2
-	match Parse("""
-		h1,h2
-		1,"multi
-		line
-		""") {
+	match Parse("h1,h2\n1,\"multi\nline") {
 		.Ok(_) => t.Fail("expected multiline unclosed quote error")
 		.Err(e) => {
 			t.Assert(ContainsStr(e, "line 2, column 3"), "expected start line 2, column 3 in: " + e)
@@ -495,6 +491,121 @@ fun TestLongFieldsCrlfAndColumnCountPolicies(t: ^testing.Test) {
 	t.Equal(allowed.Len(), 3)
 	t.Equal(allowed[1].Len(), 3)
 	t.Equal(allowed[2].Len(), 1)
+}
+
+@Test
+fun TestLargeRowAndFieldAccumulation(t: ^testing.Test) {
+	// 2048-column single row with mixed plain, empty, quoted-empty, and multiline quoted fields.
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 2048 {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		if i % 17 == 0 {
+			sb.Append("\"q\"\"")
+			sb.AppendI64(i)
+			sb.Append("\"\"\nend\"")
+		} else if i % 13 == 0 {
+			sb.Append("\"\"")
+		} else if i % 11 != 0 {
+			sb.Append("f")
+			sb.AppendI64(i)
+		}
+		i += 1
+	}
+	let rows = MustParse(t, sb.Build())
+	t.Equal(rows.Len(), 1)
+	t.Equal(rows[0].Len(), 2048)
+	t.Equal(rows[0][0], "q\"0\"\nend")
+	t.Equal(rows[0][11], "")
+	t.Equal(rows[0][12], "f12")
+	t.Equal(rows[0][13], "")
+	t.Equal(rows[0][17], "q\"17\"\nend")
+	t.Equal(rows[0][34], "q\"34\"\nend")
+	t.Equal(rows[0][2047], "f2047")
+
+	let formatted = match Format(rows) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	let back = MustParse(t, formatted)
+	t.Equal(back.Len(), 1)
+	t.Equal(back[0].Len(), 2048)
+	t.Equal(back[0][0], rows[0][0])
+	t.Equal(back[0][13], "")
+	t.Equal(back[0][17], rows[0][17])
+	t.Equal(back[0][2047], rows[0][2047])
+}
+
+@Test
+fun TestQuotedEscapeBufferReuseAndRecordsFormat(t: ^testing.Test) {
+	// Escaped quoted fields of varying lengths in consecutive rows exercise shared scratch reuse.
+	let sb = StringBuilder.New()
+	sb.Append("k,v,l\n")
+	var i = 0
+	for i < 64 {
+		sb.AppendI64(i)
+		sb.Append(",\"v\"\"")
+		sb.Append("x".Repeat(i % 9 * 5))
+		sb.AppendI64(i)
+		sb.Append("\"\"\"")
+		sb.Append(",--\n")
+		i += 1
+	}
+	let raw = sb.Build()
+	let parsed = MustParse(t, raw)
+	t.Equal(parsed.Len(), 65)
+	t.Equal(parsed[0][0], "k")
+	var r = 1
+	for r < parsed.Len() {
+		let idx = r - 1
+		let want = "v\"" + "x".Repeat(idx % 9 * 5) + I64ToString(idx) + "\""
+		if parsed[r][1] != want {
+			t.Fail("escaped quoted field mismatch at row " + I64ToString(idx) + ": got " + parsed[r][1])
+		}
+		t.Equal(parsed[r][0], I64ToString(idx))
+		t.Equal(parsed[r][2], "--")
+		r += 1
+	}
+
+	// Header-mapped formatting reuses its output buffer across short and long quoted values.
+	let headers = ["id", "note", "flag"]
+	let recRows: List[Map[String, String]] = []
+	var j = 0
+	for j < 48 {
+		let rec: Map[String, String] = [:]
+		rec.Set("id", I64ToString(j))
+		rec.Set("note", "n\"q" + "z".Repeat(j % 8 * 7) + "\n" + I64ToString(j))
+		rec.Set("flag", if j % 3 == 0 { "" } else { "ok" })
+		recRows.Push(rec)
+		j += 1
+	}
+	let formatted = match FormatRecordsWith(headers, recRows, Options{ useCrLf: true }) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	let table = match ParseRecords(formatted) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			RecordTable{ headers: []; rows: [] }
+		}
+	}
+	t.Equal(table.Len(), 48)
+	var k = 0
+	for k < 48 {
+		let want = "n\"q" + "z".Repeat(k % 8 * 7) + "\n" + I64ToString(k)
+		t.Equal(table.Get(k, "note"), want)
+		t.Equal(table.Get(k, "flag"), if k % 3 == 0 { "" } else { "ok" })
+		k += 1
+	}
 }
 
 @Bench

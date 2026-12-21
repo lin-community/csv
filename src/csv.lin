@@ -114,12 +114,19 @@ pub fun Parse(input: String) -> List[List[String]] ! String {
 pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 	_ = try ValidateOptions(opts)
 	let n = input.Len()
+	let bytes = input.Bytes()
 	var pos: I64 = if HasUtf8Bom(input) { UTF8_BOM_LEN } else { 0 }
 	var line: I64 = 1
 	var col: I64 = 1
-	let rows: List[List[String]] = []
+	var rowHint = n / 48 + 2
+	if rowHint > 4096 {
+		rowHint = 4096
+	}
+	let rows: List[List[String]] = if n == 0 { [] } else { List[List[String]].WithCapacity(rowHint) }
 	var expectedFields: I64 = -1
 	let delim = opts.delimiter
+	var escapeBuf: List[U8] = []
+	var escapeInited = false
 
 	for pos < n {
 		let b0 = input.ByteAt(pos)
@@ -163,7 +170,8 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 		}
 
 		let recordLine = line
-		let row: List[String] = []
+		let rowCap = if expectedFields > 0 && !opts.allowVariableFields { expectedFields } else { 4 }
+		let row: List[String] = List[String].WithCapacity(rowCap)
 		var recordDone = false
 
 		for !recordDone {
@@ -187,7 +195,6 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 				let contentStart = pos
 				var segStart = pos
 				var hasEscaped = false
-				var fieldBuf = StringBuilder.New()
 				var closed = false
 				var closeEnd = pos
 
@@ -200,11 +207,16 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 						if pos < n && input.ByteAt(pos) == b'"' {
 							if !hasEscaped {
 								hasEscaped = true
+								if !escapeInited {
+									escapeBuf = List[U8].WithCapacity(64)
+									escapeInited = true
+								}
+								escapeBuf.Clear()
 							}
 							if quotePos > segStart {
-								fieldBuf.Append(input.Slice(segStart, quotePos))
+								escapeBuf.AppendSlice(bytes[segStart..quotePos])
 							}
-							fieldBuf.AppendByte(b'"')
+							escapeBuf.Push(b'"')
 							pos += 1
 							col += 1
 							segStart = pos
@@ -234,9 +246,9 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 
 				if hasEscaped {
 					if closeEnd > segStart {
-						fieldBuf.Append(input.Slice(segStart, closeEnd))
+						escapeBuf.AppendSlice(bytes[segStart..closeEnd])
 					}
-					row.Push(fieldBuf.Build())
+					row.Push(String.FromBytes(escapeBuf))
 				} else {
 					row.Push(input.Slice(contentStart, closeEnd))
 				}
@@ -338,36 +350,53 @@ fun FieldNeedsQuotes(field: String, colCount: I64, rowIdx: I64, colIdx: I64, opt
 	false
 }
 
-fun AppendFormattedField(sb: StringBuilder, field: String, colCount: I64, rowIdx: I64, colIdx: I64, opts: Options) {
+fun AppendFormattedField(buf: List[U8], field: String, colCount: I64, rowIdx: I64, colIdx: I64, opts: Options) {
 	if FieldNeedsQuotes(field, colCount, rowIdx, colIdx, opts) {
-		sb.AppendByte(b'"')
+		buf.Push(b'"')
 		let flen = field.Len()
+		let bytes = field.Bytes()
 		var segStart = 0
 		var fi = 0
 		for fi < flen {
 			if field.ByteAt(fi) == b'"' {
 				if fi > segStart {
-					sb.Append(field.Slice(segStart, fi))
+					buf.AppendSlice(bytes[segStart..fi])
 				}
-				sb.Append("\"\"")
+				buf.Push(b'"')
+				buf.Push(b'"')
 				segStart = fi + 1
 			}
 			fi += 1
 		}
 		if flen > segStart {
-			sb.Append(field.Slice(segStart, flen))
+			buf.AppendSlice(bytes[segStart..flen])
 		}
-		sb.AppendByte(b'"')
+		buf.Push(b'"')
 	} else {
-		sb.Append(field)
+		buf.AppendSlice(field.Bytes())
 	}
 }
 
-fun AppendLineEnding(sb: StringBuilder, useCrLf: Bool) {
+fun FormattedFieldLen(field: String, colCount: I64, rowIdx: I64, colIdx: I64, opts: Options) -> I64 {
+	let flen = field.Len()
+	if !FieldNeedsQuotes(field, colCount, rowIdx, colIdx, opts) { return flen }
+	var outLen = flen + 2
+	var i = 0
+	for i < flen {
+		if field.ByteAt(i) == b'"' {
+			outLen += 1
+		}
+		i += 1
+	}
+	outLen
+}
+
+fun AppendLineEnding(buf: List[U8], useCrLf: Bool) {
 	if useCrLf {
-		sb.Append("\r\n")
+		buf.Push(b'\r')
+		buf.Push(b'\n')
 	} else {
-		sb.AppendByte(b'\n')
+		buf.Push(b'\n')
 	}
 }
 
@@ -379,11 +408,13 @@ pub fun Format(rows: List[List[String]]) -> String ! String {
 /// Serializes rows of string fields into CSV or TSV text according to `opts`.
 pub fun FormatWith(rows: List[List[String]], opts: Options) -> String ! String {
 	_ = try ValidateOptions(opts)
-	if rows.Len() == 0 { return .Ok("") }
+	let rowCount = rows.Len()
+	if rowCount == 0 { return .Ok("") }
 	var expectedCols: I64 = -1
-	let sb = StringBuilder.New()
+	var totalBytes: I64 = 0
+	var totalFields: I64 = 0
 	var r = 0
-	for r < rows.Len() {
+	for r < rowCount {
 		let row = rows[r]
 		let cols = row.Len()
 		if cols == 0 {
@@ -397,18 +428,32 @@ pub fun FormatWith(rows: List[List[String]], opts: Options) -> String ! String {
 				return .Err(msg)
 			}
 		}
+		totalFields += cols
+		var c = 0
+		for c < cols {
+			totalBytes += row[c].Len()
+			c += 1
+		}
+		r += 1
+	}
+	let capacity = totalBytes + totalFields * 3 + rowCount * 2 + 16
+	let out = List[U8].WithCapacity(capacity)
+	r = 0
+	for r < rowCount {
+		let row = rows[r]
+		let cols = row.Len()
 		var c = 0
 		for c < cols {
 			if c > 0 {
-				sb.AppendByte(opts.delimiter)
+				out.Push(opts.delimiter)
 			}
-			AppendFormattedField(sb, row[c], cols, r, c, opts)
+			AppendFormattedField(out, row[c], cols, r, c, opts)
 			c += 1
 		}
-		AppendLineEnding(sb, opts.useCrLf)
+		AppendLineEnding(out, opts.useCrLf)
 		r += 1
 	}
-	.Ok(sb.Build())
+	.Ok(String.FromBytes(out))
 }
 
 /// Parses CSV text whose first non-empty row is a header into a `RecordTable` using default options.
@@ -422,7 +467,7 @@ pub fun ParseRecordsWith(input: String, opts: Options) -> RecordTable ! String {
 	if raw.Len() == 0 { return .Ok(RecordTable{ headers: []; rows: [] }) }
 	let headers = raw[0]
 	_ = try ValidateUniqueHeaders(headers)
-	let outRows: List[Map[String, String]] = []
+	let outRows: List[Map[String, String]] = List[Map[String, String]].WithCapacity(raw.Len() - 1)
 	var r = 1
 	for r < raw.Len() {
 		let srcRow = raw[r]
@@ -457,29 +502,50 @@ pub fun FormatRecordsWith(headers: List[String], rows: List[Map[String, String]]
 		return .Err("csv: cannot format non-empty records with empty headers")
 	}
 	_ = try ValidateUniqueHeaders(headers)
-	let sb = StringBuilder.New()
+	let rowCount = rows.Len()
+	let lineEndLen: I64 = if opts.useCrLf { 2 } else { 1 }
+	var headerLen: I64 = cols - 1 + lineEndLen
 	var c = 0
 	for c < cols {
-		if c > 0 {
-			sb.AppendByte(opts.delimiter)
-		}
-		AppendFormattedField(sb, headers[c], cols, 0, c, opts)
+		headerLen += FormattedFieldLen(headers[c], cols, 0, c, opts)
 		c += 1
 	}
-	AppendLineEnding(sb, opts.useCrLf)
+	var rowEstimate: I64 = cols - 1 + lineEndLen
+	if rowCount > 0 {
+		let firstRec = rows[0]
+		c = 0
+		for c < cols {
+			rowEstimate += FormattedFieldLen(firstRec.GetOr(headers[c], ""), cols, 1, c, opts)
+			c += 1
+		}
+	}
+	var capacity = headerLen + rowCount * (rowEstimate + 2) + 16
+	if capacity > 4194304 {
+		capacity = 4194304
+	}
+	let out = List[U8].WithCapacity(capacity)
+	c = 0
+	for c < cols {
+		if c > 0 {
+			out.Push(opts.delimiter)
+		}
+		AppendFormattedField(out, headers[c], cols, 0, c, opts)
+		c += 1
+	}
+	AppendLineEnding(out, opts.useCrLf)
 	var r = 0
-	for r < rows.Len() {
+	for r < rowCount {
 		let rec = rows[r]
 		var hc = 0
 		for hc < cols {
 			if hc > 0 {
-				sb.AppendByte(opts.delimiter)
+				out.Push(opts.delimiter)
 			}
-			AppendFormattedField(sb, rec.GetOr(headers[hc], ""), cols, r + 1, hc, opts)
+			AppendFormattedField(out, rec.GetOr(headers[hc], ""), cols, r + 1, hc, opts)
 			hc += 1
 		}
-		AppendLineEnding(sb, opts.useCrLf)
+		AppendLineEnding(out, opts.useCrLf)
 		r += 1
 	}
-	.Ok(sb.Build())
+	.Ok(String.FromBytes(out))
 }
