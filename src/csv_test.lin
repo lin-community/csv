@@ -407,11 +407,7 @@ fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
 	}
 
 	// 2. Unclosed multiline quote starting on line 2
-	match Parse("""
-		h1,h2
-		1,"multi
-		line
-		""") {
+	match Parse("h1,h2\n1,\"multi\nline") {
 		.Ok(_) => t.Fail("expected multiline unclosed quote error")
 		.Err(e) => {
 			t.Assert(ContainsStr(e, "line 2, column 3"), "expected start line 2, column 3 in: " + e)
