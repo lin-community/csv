@@ -14,7 +14,7 @@ Pure-Lin RFC 4180 CSV and TSV parser, serializer, and header-mapped record codec
 
 ```toml
 [dependencies]
-"lin-community/csv" = "0.1.0"
+"lin-community/csv" = "0.1.3"
 ```
 
 ```bash
