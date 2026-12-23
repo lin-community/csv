@@ -563,11 +563,11 @@ fun TestQuotedEscapeBufferReuseAndRecordsFormat(t: ^testing.Test) {
 	var r = 1
 	for r < parsed.Len() {
 		let idx = r - 1
-		let want = "v\"" + "x".Repeat(idx % 9 * 5) + I64ToString(idx) + "\""
+		let want = "v\"" + "x".Repeat(idx % 9 * 5) + idx.ToString() + "\""
 		if parsed[r][1] != want {
-			t.Fail("escaped quoted field mismatch at row " + I64ToString(idx) + ": got " + parsed[r][1])
+			t.Fail("escaped quoted field mismatch at row " + idx.ToString() + ": got " + parsed[r][1])
 		}
-		t.Equal(parsed[r][0], I64ToString(idx))
+		t.Equal(parsed[r][0], idx.ToString())
 		t.Equal(parsed[r][2], "--")
 		r += 1
 	}
@@ -578,8 +578,8 @@ fun TestQuotedEscapeBufferReuseAndRecordsFormat(t: ^testing.Test) {
 	var j = 0
 	for j < 48 {
 		let rec: Map[String, String] = [:]
-		rec.Set("id", I64ToString(j))
-		rec.Set("note", "n\"q" + "z".Repeat(j % 8 * 7) + "\n" + I64ToString(j))
+		rec.Set("id", j.ToString())
+		rec.Set("note", "n\"q" + "z".Repeat(j % 8 * 7) + "\n" + j.ToString())
 		rec.Set("flag", if j % 3 == 0 { "" } else { "ok" })
 		recRows.Push(rec)
 		j += 1
@@ -601,7 +601,7 @@ fun TestQuotedEscapeBufferReuseAndRecordsFormat(t: ^testing.Test) {
 	t.Equal(table.Len(), 48)
 	var k = 0
 	for k < 48 {
-		let want = "n\"q" + "z".Repeat(k % 8 * 7) + "\n" + I64ToString(k)
+		let want = "n\"q" + "z".Repeat(k % 8 * 7) + "\n" + k.ToString()
 		t.Equal(table.Get(k, "note"), want)
 		t.Equal(table.Get(k, "flag"), if k % 3 == 0 { "" } else { "ok" })
 		k += 1

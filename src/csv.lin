@@ -240,7 +240,7 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 				}
 
 				if !closed {
-					let msg = "csv: unclosed quoted field starting at line " + I64ToString(quoteLine) + ", column " + I64ToString(quoteCol) + " (unexpected EOF at line " + I64ToString(line) + ", column " + I64ToString(col) + ")"
+					let msg = "csv: unclosed quoted field starting at line " + quoteLine.ToString() + ", column " + quoteCol.ToString() + " (unexpected EOF at line " + line.ToString() + ", column " + col.ToString() + ")"
 					return .Err(msg)
 				}
 
@@ -269,7 +269,7 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 					col = 1
 					recordDone = true
 				} else {
-					let msg = "csv: unexpected character after closing quote at line " + I64ToString(line) + ", column " + I64ToString(col)
+					let msg = "csv: unexpected character after closing quote at line " + line.ToString() + ", column " + col.ToString()
 					return .Err(msg)
 				}
 			} else {
@@ -301,10 +301,10 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 						recordDone = true
 						break
 					} else if ub == b'"' {
-						let msg = "csv: stray quote in unquoted field at line " + I64ToString(line) + ", column " + I64ToString(col)
+						let msg = "csv: stray quote in unquoted field at line " + line.ToString() + ", column " + col.ToString()
 						return .Err(msg)
 					} else if ub == b'\r' {
-						let msg = "csv: bare carriage return outside quoted field at line " + I64ToString(line) + ", column " + I64ToString(col)
+						let msg = "csv: bare carriage return outside quoted field at line " + line.ToString() + ", column " + col.ToString()
 						return .Err(msg)
 					} else {
 						pos += 1
@@ -318,7 +318,7 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 			if expectedFields < 0 {
 				expectedFields = row.Len()
 			} else if row.Len() != expectedFields {
-				let msg = "csv: wrong number of fields at line " + I64ToString(recordLine) + ": expected " + I64ToString(expectedFields) + ", got " + I64ToString(row.Len())
+				let msg = "csv: wrong number of fields at line " + recordLine.ToString() + ": expected " + expectedFields.ToString() + ", got " + row.Len().ToString()
 				return .Err(msg)
 			}
 		}
@@ -418,13 +418,13 @@ pub fun FormatWith(rows: List[List[String]], opts: Options) -> String ! String {
 		let row = rows[r]
 		let cols = row.Len()
 		if cols == 0 {
-			return .Err("csv: cannot format row with zero fields at row " + I64ToString(r))
+			return .Err("csv: cannot format row with zero fields at row " + r.ToString())
 		}
 		if !opts.allowVariableFields {
 			if expectedCols < 0 {
 				expectedCols = cols
 			} else if cols != expectedCols {
-				let msg = "csv: inconsistent field count at row " + I64ToString(r) + ": expected " + I64ToString(expectedCols) + ", got " + I64ToString(cols)
+				let msg = "csv: inconsistent field count at row " + r.ToString() + ": expected " + expectedCols.ToString() + ", got " + cols.ToString()
 				return .Err(msg)
 			}
 		}
@@ -472,7 +472,7 @@ pub fun ParseRecordsWith(input: String, opts: Options) -> RecordTable ! String {
 	for r < raw.Len() {
 		let srcRow = raw[r]
 		if opts.allowVariableFields && srcRow.Len() > headers.Len() {
-			let msg = "csv: record row " + I64ToString(r) + " has " + I64ToString(srcRow.Len()) + " fields, exceeding " + I64ToString(headers.Len()) + " header columns"
+			let msg = "csv: record row " + r.ToString() + " has " + srcRow.Len().ToString() + " fields, exceeding " + headers.Len().ToString() + " header columns"
 			return .Err(msg)
 		}
 		let rec: Map[String, String] = [:]
