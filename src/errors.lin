@@ -1,0 +1,66 @@
+//! Structured error types returned by fallible `csv` operations.
+
+/// Classification of errors produced while validating options, parsing, or formatting CSV/TSV data.
+pub enum CsvErrorKind {
+	InvalidConfig
+	InvalidInput
+	Parse
+}
+
+def CsvErrorKind: Eq {
+	/// Returns `true` when both error kinds are identical.
+	pub fun Eq(self, other: CsvErrorKind) -> Bool {
+		match self {
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.Parse => match other {
+				.Parse => true
+				_ => false
+			}
+		}
+	}
+}
+
+def CsvErrorKind: ToString {
+	/// Returns a stable lowercase label for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid_config"
+			.InvalidInput => "invalid_input"
+			.Parse => "parse"
+		}
+	}
+}
+
+/// Structured error returned by all fallible functions in `csv`.
+pub struct CsvError {
+	pub kind: CsvErrorKind
+	pub message: String
+}
+
+def CsvError {
+	/// Creates a new `CsvError` with the given classification and diagnostic message.
+	pub fun New(kind: CsvErrorKind, message: String) -> CsvError {
+		CsvError{ kind: kind; message: message }
+	}
+}
+
+def CsvError: Eq {
+	/// Returns `true` when both error kind and message are identical.
+	pub fun Eq(self, other: CsvError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+}
+
+def CsvError: ToString {
+	/// Formats this error as `kind: message`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

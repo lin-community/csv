@@ -27,7 +27,7 @@ fun MustParse(t: ^testing.Test, input: String) -> List[List[String]] {
 	match Parse(input) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			fallback
 		}
 	}
@@ -38,7 +38,7 @@ fun MustParseWith(t: ^testing.Test, input: String, opts: Options) -> List[List[S
 	match ParseWith(input, opts) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			fallback
 		}
 	}
@@ -148,7 +148,7 @@ fun TestTsvCustomDelimitersAndComments(t: ^testing.Test) {
 	let tsvFormatted = match FormatWith(tsvRows, Options.Tsv()) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -174,7 +174,7 @@ fun TestTsvCustomDelimitersAndComments(t: ^testing.Test) {
 	let cOut = match FormatWith(cRows, cOpts) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -187,8 +187,9 @@ fun TestVariableFieldsAndFieldCountValidation(t: ^testing.Test) {
 	match ParseWith(ragged, Options{ comment: b'#' }) {
 		.Ok(_) => t.Fail("expected field count error")
 		.Err(e) => {
-			t.Assert(ContainsStr(e, "line 5"), "expected error to point at line 5, got: " + e)
-			t.Assert(ContainsStr(e, "expected 3, got 2"), "expected counts in error, got: " + e)
+			t.Assert(e.kind == .Parse, "expected Parse error kind, got: " + e.kind.ToString())
+			t.Assert(ContainsStr(e.message, "line 5"), "expected error to point at line 5, got: " + e.ToString())
+			t.Assert(ContainsStr(e.message, "expected 3, got 2"), "expected counts in error, got: " + e.ToString())
 		}
 	}
 
@@ -202,7 +203,7 @@ fun TestVariableFieldsAndFieldCountValidation(t: ^testing.Test) {
 	let formatted = match FormatWith(parsed, varOpts) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -215,7 +216,7 @@ fun TestFormatAndRoundTripEdgeCases(t: ^testing.Test) {
 	let emptyOut = match Format([]) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			"bad"
 		}
 	}
@@ -226,7 +227,7 @@ fun TestFormatAndRoundTripEdgeCases(t: ^testing.Test) {
 	let seCsv = match Format(singleEmpty) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -242,7 +243,7 @@ fun TestFormatAndRoundTripEdgeCases(t: ^testing.Test) {
 	let crlfText = match FormatWith(tricky, Options{ useCrLf: true }) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -261,8 +262,9 @@ fun TestFormatAndRoundTripEdgeCases(t: ^testing.Test) {
 	t.Equal(roundTrip[1][4], "")
 
 	// Reject invalid options & malformed Format inputs
-	if let .Ok(_) = FormatWith([["a"]], Options{ delimiter: b'"' }) {
-		t.Fail("expected error for '\"' delimiter")
+	match FormatWith([["a"]], Options{ delimiter: b'"' }) {
+		.Ok(_) => t.Fail("expected error for '\"' delimiter")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "expected InvalidConfig, got: " + e.kind.ToString())
 	}
 	if let .Ok(_) = FormatWith([["a"]], Options{ delimiter: b'\n' }) {
 		t.Fail("expected error for '\\n' delimiter")
@@ -279,8 +281,9 @@ fun TestFormatAndRoundTripEdgeCases(t: ^testing.Test) {
 	if let .Ok(_) = ParseWith("a,b", Options{ delimiter: b','; comment: b',' }) {
 		t.Fail("expected error when comment matches delimiter")
 	}
-	if let .Ok(_) = Format([["a", "b"], ["1"]]) {
-		t.Fail("expected error on inconsistent row field count in Format")
+	match Format([["a", "b"], ["1"]]) {
+		.Ok(_) => t.Fail("expected error on inconsistent row field count in Format")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput, got: " + e.kind.ToString())
 	}
 	let zeroColRow: List[String] = []
 	if let .Ok(_) = Format([zeroColRow]) {
@@ -293,7 +296,7 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	let emptyTbl = match ParseRecords("") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			RecordTable{ headers: []; rows: [] }
 		}
 	}
@@ -303,7 +306,7 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	let headerOnly = match ParseRecords("id,name,role\n") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			RecordTable{ headers: []; rows: [] }
 		}
 	}
@@ -315,7 +318,7 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	let tbl = match ParseRecords(input) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			RecordTable{ headers: []; rows: [] }
 		}
 	}
@@ -330,7 +333,7 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	let out = match tbl.Format() {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -340,7 +343,7 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	let tsvOut = match tbl.FormatWith(Options.Tsv()) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -354,7 +357,7 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	let customCsv = match FormatRecords(["id", "name"], [customRow]) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -364,7 +367,7 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	let shortTbl = match ParseRecordsWith("a,b,c\n1,2\n", Options{ allowVariableFields: true }) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			RecordTable{ headers: []; rows: [] }
 		}
 	}
@@ -377,8 +380,9 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	}
 
 	// Duplicate headers rejected
-	if let .Ok(_) = ParseRecords("id,name,id\n1,a,2\n") {
-		t.Fail("expected error on duplicate header column in ParseRecords")
+	match ParseRecords("id,name,id\n1,a,2\n") {
+		.Ok(_) => t.Fail("expected error on duplicate header column in ParseRecords")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput, got: " + e.kind.ToString())
 	}
 	if let .Ok(_) = FormatRecords(["x", "x"], []) {
 		t.Fail("expected error on duplicate header column in FormatRecords")
@@ -389,7 +393,7 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	let emptyRecOut = match FormatRecords([], []) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			"bad"
 		}
 	}
@@ -402,7 +406,8 @@ fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
 	match Parse("a,\"unclosed") {
 		.Ok(_) => t.Fail("expected unclosed quote error")
 		.Err(e) => {
-			t.Assert(ContainsStr(e, "line 1, column 3"), "expected line 1, column 3 in: " + e)
+			t.Assert(e.kind == .Parse, "expected Parse error kind")
+			t.Assert(ContainsStr(e.message, "line 1, column 3"), "expected line 1, column 3 in: " + e.ToString())
 		}
 	}
 
@@ -410,8 +415,9 @@ fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
 	match Parse("h1,h2\n1,\"multi\nline") {
 		.Ok(_) => t.Fail("expected multiline unclosed quote error")
 		.Err(e) => {
-			t.Assert(ContainsStr(e, "line 2, column 3"), "expected start line 2, column 3 in: " + e)
-			t.Assert(ContainsStr(e, "line 3"), "expected EOF line 3 in: " + e)
+			t.Assert(e.kind == .Parse, "expected Parse error kind")
+			t.Assert(ContainsStr(e.message, "line 2, column 3"), "expected start line 2, column 3 in: " + e.ToString())
+			t.Assert(ContainsStr(e.message, "line 3"), "expected EOF line 3 in: " + e.ToString())
 		}
 	}
 
@@ -419,7 +425,8 @@ fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
 	match Parse("a,b\nc,d\"e") {
 		.Ok(_) => t.Fail("expected stray quote error")
 		.Err(e) => {
-			t.Assert(ContainsStr(e, "line 2, column 4"), "expected line 2, column 4 in: " + e)
+			t.Assert(e.kind == .Parse, "expected Parse error kind")
+			t.Assert(ContainsStr(e.message, "line 2, column 4"), "expected line 2, column 4 in: " + e.ToString())
 		}
 	}
 
@@ -427,7 +434,8 @@ fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
 	match Parse("a,b\n\"ok\"trailing,2") {
 		.Ok(_) => t.Fail("expected trailing char after closing quote error")
 		.Err(e) => {
-			t.Assert(ContainsStr(e, "line 2, column 5"), "expected line 2, column 5 in: " + e)
+			t.Assert(e.kind == .Parse, "expected Parse error kind")
+			t.Assert(ContainsStr(e.message, "line 2, column 5"), "expected line 2, column 5 in: " + e.ToString())
 		}
 	}
 
@@ -435,7 +443,8 @@ fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
 	match Parse("a,b\rc,d") {
 		.Ok(_) => t.Fail("expected bare carriage return error")
 		.Err(e) => {
-			t.Assert(ContainsStr(e, "line 1, column 4"), "expected line 1, column 4 in: " + e)
+			t.Assert(e.kind == .Parse, "expected Parse error kind")
+			t.Assert(ContainsStr(e.message, "line 1, column 4"), "expected line 1, column 4 in: " + e.ToString())
 		}
 	}
 
@@ -443,7 +452,8 @@ fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
 	match Parse("\"a\"\"") {
 		.Ok(_) => t.Fail("expected unclosed quote after escaped quote at EOF")
 		.Err(e) => {
-			t.Assert(ContainsStr(e, "line 1, column 1"), "expected line 1, column 1 in: " + e)
+			t.Assert(e.kind == .Parse, "expected Parse error kind")
+			t.Assert(ContainsStr(e.message, "line 1, column 1"), "expected line 1, column 1 in: " + e.ToString())
 		}
 	}
 }
@@ -457,7 +467,7 @@ fun TestLongFieldsCrlfAndColumnCountPolicies(t: ^testing.Test) {
 	let encoded = match FormatWith(rowsIn, Options{ useCrLf: true }) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -484,7 +494,8 @@ fun TestLongFieldsCrlfAndColumnCountPolicies(t: ^testing.Test) {
 	match Parse("a,b\n1,2,3\n") {
 		.Ok(_) => t.Fail("expected error on row with too many columns")
 		.Err(e) => {
-			t.Assert(ContainsStr(e, "expected 2, got 3"), "unexpected err: " + e)
+			t.Assert(e.kind == .Parse, "expected Parse error kind")
+			t.Assert(ContainsStr(e.message, "expected 2, got 3"), "unexpected err: " + e.ToString())
 		}
 	}
 	let allowed = MustParseWith(t, "a,b\n1,2,3\n4\n", Options{ allowVariableFields: true })
@@ -528,7 +539,7 @@ fun TestLargeRowAndFieldAccumulation(t: ^testing.Test) {
 	let formatted = match Format(rows) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -587,14 +598,14 @@ fun TestQuotedEscapeBufferReuseAndRecordsFormat(t: ^testing.Test) {
 	let formatted = match FormatRecordsWith(headers, recRows, Options{ useCrLf: true }) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
 	let table = match ParseRecords(formatted) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			RecordTable{ headers: []; rows: [] }
 		}
 	}
@@ -605,6 +616,29 @@ fun TestQuotedEscapeBufferReuseAndRecordsFormat(t: ^testing.Test) {
 		t.Equal(table.Get(k, "note"), want)
 		t.Equal(table.Get(k, "flag"), if k % 3 == 0 { "" } else { "ok" })
 		k += 1
+	}
+}
+
+@Test
+fun TestStructuredCsvErrors(t: ^testing.Test) {
+	let e1 = CsvError.New(.InvalidConfig, "bad delim")
+	let e2 = CsvError.New(.InvalidConfig, "bad delim")
+	let e3 = CsvError.New(.Parse, "bad delim")
+	t.Assert(e1 == e2, "expected identical CsvError values to compare equal")
+	t.Assert(e1 != e3, "expected different CsvErrorKind values to compare unequal")
+	t.Equal(e1.kind.ToString(), "invalid_config")
+	t.Equal(CsvErrorKind.InvalidInput.ToString(), "invalid_input")
+	t.Equal(CsvErrorKind.Parse.ToString(), "parse")
+	t.Equal(e1.ToString(), "invalid_config: bad delim")
+
+	match ParseRecordsWith("a,b\n1,2,3\n", Options{ allowVariableFields: true }) {
+		.Ok(_) => t.Fail("expected Parse error when row exceeds headers")
+		.Err(e) => t.Assert(e.kind == .Parse, "expected Parse error kind, got: " + e.kind.ToString())
+	}
+	let emptyRow: Map[String, String] = [:]
+	match FormatRecords([], [emptyRow]) {
+		.Ok(_) => t.Fail("expected InvalidInput error when headers are empty")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput error kind, got: " + e.kind.ToString())
 	}
 }
 

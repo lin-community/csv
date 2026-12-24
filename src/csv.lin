@@ -58,35 +58,39 @@ def RecordTable {
 
 	/// Serializes `self` into RFC 4180 CSV text using default options.
 
-	pub fun Format(self) -> String ! String {
+	pub fun Format(self) -> String ! CsvError {
 		FormatRecords(self.headers, self.rows)
 	}
 
 	/// Serializes `self` into CSV/TSV text using `opts`.
 
-	pub fun FormatWith(self, opts: Options) -> String ! String {
+	pub fun FormatWith(self, opts: Options) -> String ! CsvError {
 		FormatRecordsWith(self.headers, self.rows, opts)
 	}
 }
 
-fun ValidateOptions(opts: Options) -> Bool ! String {
+fun ValidateOptions(opts: Options) -> Bool ! CsvError {
 	let d = opts.delimiter
-	if d == 0 as U8 { return .Err("csv: invalid delimiter (NUL byte)") }
+	if d == 0 as U8 {
+		return .Err(CsvError.New(.InvalidConfig, "csv: invalid delimiter (NUL byte)"))
+	}
 	if d == b'"' {
-		return .Err("csv: invalid delimiter ('\"' cannot be used as delimiter)")
+		return .Err(CsvError.New(.InvalidConfig, "csv: invalid delimiter ('\"' cannot be used as delimiter)"))
 	}
 	if d == b'\r' || d == b'\n' {
-		return .Err("csv: invalid delimiter (CR/LF cannot be used as delimiter)")
+		return .Err(CsvError.New(.InvalidConfig, "csv: invalid delimiter (CR/LF cannot be used as delimiter)"))
 	}
 	if d >= ASCII_LIMIT {
-		return .Err("csv: invalid delimiter (must be single-byte ASCII)")
+		return .Err(CsvError.New(.InvalidConfig, "csv: invalid delimiter (must be single-byte ASCII)"))
 	}
 
 	let c = opts.comment
 	if c != 0 as U8 {
-		if c == d { return .Err("csv: comment character cannot match delimiter") }
+		if c == d {
+			return .Err(CsvError.New(.InvalidConfig, "csv: comment character cannot match delimiter"))
+		}
 		if c == b'"' || c == b'\r' || c == b'\n' || c >= ASCII_LIMIT {
-			return .Err("csv: invalid comment character")
+			return .Err(CsvError.New(.InvalidConfig, "csv: invalid comment character"))
 		}
 	}
 	.Ok(true)
@@ -96,22 +100,24 @@ fun HasUtf8Bom(s: String) -> Bool {
 	s.Len() >= UTF8_BOM_LEN && s.ByteAt(0) == UTF8_BOM_0 && s.ByteAt(1) == UTF8_BOM_1 && s.ByteAt(2) == UTF8_BOM_2
 }
 
-fun ValidateUniqueHeaders(headers: List[String]) -> Bool ! String {
+fun ValidateUniqueHeaders(headers: List[String]) -> Bool ! CsvError {
 	let seen: Map[String, Bool] = [:]
 	for h in headers {
-		if seen.Has(h) { return .Err("csv: duplicate header column \"" + h + "\"") }
+		if seen.Has(h) {
+			return .Err(CsvError.New(.InvalidInput, "csv: duplicate header column \"" + h + "\""))
+		}
 		seen.Set(h, true)
 	}
 	.Ok(true)
 }
 
 /// Parses an RFC 4180 CSV string into rows of string fields using default options.
-pub fun Parse(input: String) -> List[List[String]] ! String {
+pub fun Parse(input: String) -> List[List[String]] ! CsvError {
 	ParseWith(input, Options{})
 }
 
 /// Parses a CSV or TSV string into rows of string fields according to `opts`.
-pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
+pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError {
 	_ = try ValidateOptions(opts)
 	let n = input.Len()
 	let bytes = input.Bytes()
@@ -241,7 +247,7 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 
 				if !closed {
 					let msg = "csv: unclosed quoted field starting at line " + quoteLine.ToString() + ", column " + quoteCol.ToString() + " (unexpected EOF at line " + line.ToString() + ", column " + col.ToString() + ")"
-					return .Err(msg)
+					return .Err(CsvError.New(.Parse, msg))
 				}
 
 				if hasEscaped {
@@ -270,7 +276,7 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 					recordDone = true
 				} else {
 					let msg = "csv: unexpected character after closing quote at line " + line.ToString() + ", column " + col.ToString()
-					return .Err(msg)
+					return .Err(CsvError.New(.Parse, msg))
 				}
 			} else {
 				let start = pos
@@ -302,10 +308,10 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 						break
 					} else if ub == b'"' {
 						let msg = "csv: stray quote in unquoted field at line " + line.ToString() + ", column " + col.ToString()
-						return .Err(msg)
+						return .Err(CsvError.New(.Parse, msg))
 					} else if ub == b'\r' {
 						let msg = "csv: bare carriage return outside quoted field at line " + line.ToString() + ", column " + col.ToString()
-						return .Err(msg)
+						return .Err(CsvError.New(.Parse, msg))
 					} else {
 						pos += 1
 						col += 1
@@ -319,7 +325,7 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! String {
 				expectedFields = row.Len()
 			} else if row.Len() != expectedFields {
 				let msg = "csv: wrong number of fields at line " + recordLine.ToString() + ": expected " + expectedFields.ToString() + ", got " + row.Len().ToString()
-				return .Err(msg)
+				return .Err(CsvError.New(.Parse, msg))
 			}
 		}
 
@@ -401,12 +407,12 @@ fun AppendLineEnding(buf: List[U8], useCrLf: Bool) {
 }
 
 /// Serializes rows of string fields into RFC 4180 CSV text using default options.
-pub fun Format(rows: List[List[String]]) -> String ! String {
+pub fun Format(rows: List[List[String]]) -> String ! CsvError {
 	FormatWith(rows, Options{})
 }
 
 /// Serializes rows of string fields into CSV or TSV text according to `opts`.
-pub fun FormatWith(rows: List[List[String]], opts: Options) -> String ! String {
+pub fun FormatWith(rows: List[List[String]], opts: Options) -> String ! CsvError {
 	_ = try ValidateOptions(opts)
 	let rowCount = rows.Len()
 	if rowCount == 0 { return .Ok("") }
@@ -418,14 +424,14 @@ pub fun FormatWith(rows: List[List[String]], opts: Options) -> String ! String {
 		let row = rows[r]
 		let cols = row.Len()
 		if cols == 0 {
-			return .Err("csv: cannot format row with zero fields at row " + r.ToString())
+			return .Err(CsvError.New(.InvalidInput, "csv: cannot format row with zero fields at row " + r.ToString()))
 		}
 		if !opts.allowVariableFields {
 			if expectedCols < 0 {
 				expectedCols = cols
 			} else if cols != expectedCols {
 				let msg = "csv: inconsistent field count at row " + r.ToString() + ": expected " + expectedCols.ToString() + ", got " + cols.ToString()
-				return .Err(msg)
+				return .Err(CsvError.New(.InvalidInput, msg))
 			}
 		}
 		totalFields += cols
@@ -457,12 +463,12 @@ pub fun FormatWith(rows: List[List[String]], opts: Options) -> String ! String {
 }
 
 /// Parses CSV text whose first non-empty row is a header into a `RecordTable` using default options.
-pub fun ParseRecords(input: String) -> RecordTable ! String {
+pub fun ParseRecords(input: String) -> RecordTable ! CsvError {
 	ParseRecordsWith(input, Options{})
 }
 
 /// Parses CSV or TSV text whose first non-comment row is a header into a `RecordTable` according to `opts`.
-pub fun ParseRecordsWith(input: String, opts: Options) -> RecordTable ! String {
+pub fun ParseRecordsWith(input: String, opts: Options) -> RecordTable ! CsvError {
 	let raw = try ParseWith(input, opts)
 	if raw.Len() == 0 { return .Ok(RecordTable{ headers: []; rows: [] }) }
 	let headers = raw[0]
@@ -473,7 +479,7 @@ pub fun ParseRecordsWith(input: String, opts: Options) -> RecordTable ! String {
 		let srcRow = raw[r]
 		if opts.allowVariableFields && srcRow.Len() > headers.Len() {
 			let msg = "csv: record row " + r.ToString() + " has " + srcRow.Len().ToString() + " fields, exceeding " + headers.Len().ToString() + " header columns"
-			return .Err(msg)
+			return .Err(CsvError.New(.Parse, msg))
 		}
 		let rec: Map[String, String] = [:]
 		var c = 0
@@ -489,17 +495,17 @@ pub fun ParseRecordsWith(input: String, opts: Options) -> RecordTable ! String {
 }
 
 /// Serializes `headers` and row maps into RFC 4180 CSV text using default options.
-pub fun FormatRecords(headers: List[String], rows: List[Map[String, String]]) -> String ! String {
+pub fun FormatRecords(headers: List[String], rows: List[Map[String, String]]) -> String ! CsvError {
 	FormatRecordsWith(headers, rows, Options{})
 }
 
 /// Serializes `headers` and row maps into CSV or TSV text according to `opts`.
-pub fun FormatRecordsWith(headers: List[String], rows: List[Map[String, String]], opts: Options) -> String ! String {
+pub fun FormatRecordsWith(headers: List[String], rows: List[Map[String, String]], opts: Options) -> String ! CsvError {
 	_ = try ValidateOptions(opts)
 	let cols = headers.Len()
 	if cols == 0 {
 		if rows.Len() == 0 { return .Ok("") }
-		return .Err("csv: cannot format non-empty records with empty headers")
+		return .Err(CsvError.New(.InvalidInput, "csv: cannot format non-empty records with empty headers"))
 	}
 	_ = try ValidateUniqueHeaders(headers)
 	let rowCount = rows.Len()

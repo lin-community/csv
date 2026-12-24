@@ -22,14 +22,21 @@ Pure-Lin RFC 4180 CSV and TSV parser, serializer, and header-mapped record codec
 - `pub fun RecordTable.Len(self) -> I64` — Returns the number of data rows (excluding the header row).
 - `pub fun RecordTable.Get(self, rowIdx: I64, header: String) -> String` — Returns the value at `rowIdx` for column `header`, or `""` if out of range or absent.
 - `pub fun RecordTable.GetOr(self, rowIdx: I64, header: String, fallback: String) -> String` — Returns the value at `rowIdx` for column `header`, or `fallback` if out of range or absent.
-- `pub fun RecordTable.Format(self) -> Result[String,String]` — Serializes `self` into RFC 4180 CSV text using default options.
-- `pub fun RecordTable.FormatWith(self, opts: Options) -> Result[String,String]` — Serializes `self` into CSV/TSV text using `opts`.
-- `pub fun Parse(input: String) -> Result[List[List[String]],String]` — Parses an RFC 4180 CSV string into rows of string fields using default options.
-- `pub fun ParseWith(input: String, opts: Options) -> Result[List[List[String]],String]` — Parses a CSV or TSV string into rows of string fields according to `opts`.
-- `pub fun Format(rows: List[List[String]]) -> Result[String,String]` — Serializes rows of string fields into RFC 4180 CSV text using default options.
-- `pub fun FormatWith(rows: List[List[String]], opts: Options) -> Result[String,String]` — Serializes rows of string fields into CSV or TSV text according to `opts`.
-- `pub fun ParseRecords(input: String) -> Result[RecordTable,String]` — Parses CSV text whose first non-empty row is a header into a `RecordTable` using default options.
-- `pub fun ParseRecordsWith(input: String, opts: Options) -> Result[RecordTable,String]` — Parses CSV or TSV text whose first non-comment row is a header into a `RecordTable` according to `opts`.
-- `pub fun FormatRecords(headers: List[String], rows: List[Map[String,String]]) -> Result[String,String]` — Serializes `headers` and row maps into RFC 4180 CSV text using default options.
-- `pub fun FormatRecordsWith(headers: List[String], rows: List[Map[String,String]], opts: Options) -> Result[String,String]` — Serializes `headers` and row maps into CSV or TSV text according to `opts`.
+- `pub fun RecordTable.Format(self) -> Result[String,CsvError]` — Serializes `self` into RFC 4180 CSV text using default options.
+- `pub fun RecordTable.FormatWith(self, opts: Options) -> Result[String,CsvError]` — Serializes `self` into CSV/TSV text using `opts`.
+- `pub fun Parse(input: String) -> Result[List[List[String]],CsvError]` — Parses an RFC 4180 CSV string into rows of string fields using default options.
+- `pub fun ParseWith(input: String, opts: Options) -> Result[List[List[String]],CsvError]` — Parses a CSV or TSV string into rows of string fields according to `opts`.
+- `pub fun Format(rows: List[List[String]]) -> Result[String,CsvError]` — Serializes rows of string fields into RFC 4180 CSV text using default options.
+- `pub fun FormatWith(rows: List[List[String]], opts: Options) -> Result[String,CsvError]` — Serializes rows of string fields into CSV or TSV text according to `opts`.
+- `pub fun ParseRecords(input: String) -> Result[RecordTable,CsvError]` — Parses CSV text whose first non-empty row is a header into a `RecordTable` using default options.
+- `pub fun ParseRecordsWith(input: String, opts: Options) -> Result[RecordTable,CsvError]` — Parses CSV or TSV text whose first non-comment row is a header into a `RecordTable` according to `opts`.
+- `pub fun FormatRecords(headers: List[String], rows: List[Map[String,String]]) -> Result[String,CsvError]` — Serializes `headers` and row maps into RFC 4180 CSV text using default options.
+- `pub fun FormatRecordsWith(headers: List[String], rows: List[Map[String,String]], opts: Options) -> Result[String,CsvError]` — Serializes `headers` and row maps into CSV or TSV text according to `opts`.
+- `pub enum CsvErrorKind { InvalidConfig InvalidInput Parse }` — Classification of errors produced while validating options, parsing, or formatting CSV/TSV data.
+- `pub fun CsvErrorKind.Eq(self, other: CsvErrorKind) -> Bool` — Returns `true` when both error kinds are identical.
+- `pub fun CsvErrorKind.ToString(self) -> String` — Returns a stable lowercase label for this error kind.
+- `pub struct CsvError { pub kind: CsvErrorKind pub message: String }` — Structured error returned by all fallible functions in `csv`.
+- `pub fun CsvError.New(kind: CsvErrorKind, message: String) -> CsvError` — Creates a new `CsvError` with the given classification and diagnostic message.
+- `pub fun CsvError.Eq(self, other: CsvError) -> Bool` — Returns `true` when both error kind and message are identical.
+- `pub fun CsvError.ToString(self) -> String` — Formats this error as `kind: message`.
 
