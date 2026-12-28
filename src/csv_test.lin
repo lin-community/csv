@@ -4,11 +4,17 @@ import std.strings
 import std.testing
 
 fun ContainsStr(s: String, sub: String) -> Bool {
-	if sub.Len() == 0 { return true }
-	if sub.Len() > s.Len() { return false }
+	if sub.Len() == 0 {
+		return true
+	}
+	if sub.Len() > s.Len() {
+		return false
+	}
 	var i = 0
 	for i <= s.Len() - sub.Len() {
-		if s.Slice(i, i + sub.Len()) == sub { return true }
+		if s.Slice(i, i + sub.Len()) == sub {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -101,13 +107,13 @@ fun TestQuotedFieldsEscapesAndMultiline(t: ^testing.Test) {
 	let raw = "id,title,notes\n1,\"Hello, \"\"Lin\"\"!\",\"Line 1\nLine 2\"\n2,\"\"\"Quoted\"\"\",\"CRLF 1\r\n#NotAComment\""
 	let rows = MustParseWith(t, raw, Options{ comment: b'#' })
 	t.Equal(rows.Len(), 3)
-	t.Equal(rows[1][1], "Hello, \"Lin\"!")
+	t.Equal(rows[1][1], #"Hello, "Lin"!"#)
 	t.Equal(rows[1][2], "Line 1\nLine 2")
-	t.Equal(rows[2][1], "\"Quoted\"")
+	t.Equal(rows[2][1], #""Quoted""#)
 	t.Equal(rows[2][2], "CRLF 1\r\n#NotAComment")
 
 	// Escaped quote right before closing quote at EOF
-	let eofEscaped = MustParse(t, "\"a\"\"\"")
+	let eofEscaped = MustParse(t, #""a""""#)
 	t.Equal(eofEscaped.Len(), 1)
 	t.Equal(eofEscaped[0][0], "a\"")
 }
@@ -156,7 +162,7 @@ fun TestTsvCustomDelimitersAndComments(t: ^testing.Test) {
 	t.Equal(tsvFormatted, tsvQuoted)
 
 	// Semicolon delimiter
-	let semiRows = MustParseWith(t, "k;v\na;\"1;2\"\n", Options{ delimiter: b';' })
+	let semiRows = MustParseWith(t, #"k;v\#na;"1;2"\#n"#, Options{ delimiter: b';' })
 	t.Equal(semiRows.Len(), 2)
 	t.Equal(semiRows[1][1], "1;2")
 
@@ -178,12 +184,12 @@ fun TestTsvCustomDelimitersAndComments(t: ^testing.Test) {
 			""
 		}
 	}
-	t.Equal(cOut, "id,tag\n\"#1\",#lin\n2,#csv\n")
+	t.Equal(cOut, ##"id,tag\##n"#1",#lin\##n2,#csv\##n"##)
 }
 
 @Test
 fun TestVariableFieldsAndFieldCountValidation(t: ^testing.Test) {
-	let ragged = "# comment\na,b,c\n1,\"multi\nline\",3\n4,5\n"
+	let ragged = #"# comment\#na,b,c\#n1,"multi\#nline",3\#n4,5\#n"#
 	match ParseWith(ragged, Options{ comment: b'#' }) {
 		.Ok(_) => t.Fail("expected field count error")
 		.Err(e) => {
@@ -208,7 +214,7 @@ fun TestVariableFieldsAndFieldCountValidation(t: ^testing.Test) {
 		}
 	}
 
-	t.Equal(formatted, "a,b,c\n1,\"multi\nline\",3\n4,5\n")
+	t.Equal(formatted, #"a,b,c\#n1,"multi\#nline",3\#n4,5\#n"#)
 }
 
 @Test
@@ -239,7 +245,10 @@ fun TestFormatAndRoundTripEdgeCases(t: ^testing.Test) {
 
 	// Leading/trailing whitespace, quotes, commas, CR, LF, BOM in first cell, and CRLF output
 	let bom = MakeBomPrefix()
-	let tricky = [[bom + "col1", " leading", "trailing ", "\ttab", "a,b"], ["say \"hi\"", "lf\nhere", "crlf\r\nhere", "cr\ronly", ""]]
+	let tricky = [
+		[bom + "col1", " leading", "trailing ", "\ttab", "a,b"],
+		[#"say "hi""#, "lf\nhere", "crlf\r\nhere", "cr\ronly", ""],
+	]
 	let crlfText = match FormatWith(tricky, Options{ useCrLf: true }) {
 		.Ok(s) => s
 		.Err(e) => {
@@ -255,7 +264,7 @@ fun TestFormatAndRoundTripEdgeCases(t: ^testing.Test) {
 	t.Equal(roundTrip[0][2], "trailing ")
 	t.Equal(roundTrip[0][3], "\ttab")
 	t.Equal(roundTrip[0][4], "a,b")
-	t.Equal(roundTrip[1][0], "say \"hi\"")
+	t.Equal(roundTrip[1][0], #"say "hi""#)
 	t.Equal(roundTrip[1][1], "lf\nhere")
 	t.Equal(roundTrip[1][2], "crlf\r\nhere")
 	t.Equal(roundTrip[1][3], "cr\ronly")
@@ -314,7 +323,7 @@ fun TestHeaderMappedRecordTable(t: ^testing.Test) {
 	t.Equal(headerOnly.headers.Len(), 3)
 	t.Equal(headerOnly.Len(), 0)
 
-	let input = "id,name,city\n1,Alice,\"New York, NY\"\n2,Bob,Tokyo\n"
+	let input = #"id,name,city\#n1,Alice,"New York, NY"\#n2,Bob,Tokyo\#n"#
 	let tbl = match ParseRecords(input) {
 		.Ok(v) => v
 		.Err(e) => {
@@ -431,7 +440,7 @@ fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
 	}
 
 	// 4. Unexpected character after closing quote
-	match Parse("a,b\n\"ok\"trailing,2") {
+	match Parse(#"a,b\#n"ok"trailing,2"#) {
 		.Ok(_) => t.Fail("expected trailing char after closing quote error")
 		.Err(e) => {
 			t.Assert(e.kind == .Parse, "expected Parse error kind")
@@ -449,7 +458,7 @@ fun TestMalformedQuoteDiagnostics(t: ^testing.Test) {
 	}
 
 	// 6. Escaped quote followed immediately by EOF without closing quote
-	match Parse("\"a\"\"") {
+	match Parse(#""a"""#) {
 		.Ok(_) => t.Fail("expected unclosed quote after escaped quote at EOF")
 		.Err(e) => {
 			t.Assert(e.kind == .Parse, "expected Parse error kind")
@@ -514,7 +523,7 @@ fun TestLargeRowAndFieldAccumulation(t: ^testing.Test) {
 			sb.AppendByte(b',')
 		}
 		if i % 17 == 0 {
-			sb.Append("\"q\"\"")
+			sb.Append(#""q"""#)
 			sb.AppendI64(i)
 			sb.Append("\"\"\nend\"")
 		} else if i % 13 == 0 {
@@ -528,12 +537,12 @@ fun TestLargeRowAndFieldAccumulation(t: ^testing.Test) {
 	let rows = MustParse(t, sb.Build())
 	t.Equal(rows.Len(), 1)
 	t.Equal(rows[0].Len(), 2048)
-	t.Equal(rows[0][0], "q\"0\"\nend")
+	t.Equal(rows[0][0], #"q"0"\#nend"#)
 	t.Equal(rows[0][11], "")
 	t.Equal(rows[0][12], "f12")
 	t.Equal(rows[0][13], "")
-	t.Equal(rows[0][17], "q\"17\"\nend")
-	t.Equal(rows[0][34], "q\"34\"\nend")
+	t.Equal(rows[0][17], #"q"17"\#nend"#)
+	t.Equal(rows[0][34], #"q"34"\#nend"#)
 	t.Equal(rows[0][2047], "f2047")
 
 	let formatted = match Format(rows) {
@@ -560,7 +569,7 @@ fun TestQuotedEscapeBufferReuseAndRecordsFormat(t: ^testing.Test) {
 	var i = 0
 	for i < 64 {
 		sb.AppendI64(i)
-		sb.Append(",\"v\"\"")
+		sb.Append(#","v"""#)
 		sb.Append("x".Repeat(i % 9 * 5))
 		sb.AppendI64(i)
 		sb.Append("\"\"\"")
@@ -649,34 +658,33 @@ fun BenchCsvParseAndFormat(b: ^testing.Bench) {
 	var i = 0
 	for i < 512 {
 		sb.AppendI64(i)
-		sb.Append(",Alice,alice@example.com,\"Hello, \"\"Lin\"\" user\",98.5\n")
+		sb.Append(#",Alice,alice@example.com,"Hello, ""Lin"" user",98.5\#n"#)
 		i += 1
 	}
 	let payload = sb.Build()
 
-	b.Run("parse_512_rows", (sb2) => {
+	b.Run("parse_512_rows") { sb2 =>
 		sb2.SetBytes(payload.Len())
-		sb2.Iter(() => {
+		sb2.Iter { =>
 			match Parse(payload) {
-
 				.Ok(rows) => sb2.Keep(rows.Len())
 				.Err(_) => {}
 			}
-		})
-	})
+		}
+	}
 
 	let parsedRows: List[List[String]] = match Parse(payload) {
 		.Ok(r) => r
 		.Err(_) => []
 	}
 
-	b.Run("format_512_rows", (sb2) => {
+	b.Run("format_512_rows") { sb2 =>
 		sb2.SetBytes(payload.Len())
-		sb2.Iter(() => {
+		sb2.Iter { =>
 			match Format(parsedRows) {
 				.Ok(s) => sb2.Keep(s.Len())
 				.Err(_) => {}
 			}
-		})
-	})
+		}
+	}
 }

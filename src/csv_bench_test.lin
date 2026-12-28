@@ -1,0 +1,100 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+fun BuildPlainCsv(rows: I64) -> String {
+	let sb = StringBuilder.WithCapacity(rows * 48)
+	sb.Append("id,name,role,score,region\n")
+	var i = 0
+	for i < rows {
+		sb.AppendI64(i)
+		sb.Append(",user-")
+		sb.AppendI64(i)
+		sb.Append(",engineer,")
+		sb.AppendI64(i * 7 % 100)
+		sb.Append(",us-west\n")
+		i += 1
+	}
+	sb.Build()
+}
+
+fun BuildQuotedCsv(rows: I64) -> String {
+	let sb = StringBuilder.WithCapacity(rows * 72)
+	sb.Append("id,title,note,region\n")
+	var i = 0
+	for i < rows {
+		sb.AppendI64(i)
+		sb.Append(#","hello, ""world""","line one\#nline two",eu-central\#n"#)
+		i += 1
+	}
+	sb.Build()
+}
+
+@Bench
+fun BenchCsvParse1kPlain(b: ^testing.Bench) {
+	let src = BuildPlainCsv(1000)
+	b.SetBytes(src.Len())
+	b.Iter { =>
+		match Parse(src) {
+			.Ok(rows) => b.Keep(rows.Len())
+			.Err(_) => panic "unexpected parse error"
+		}
+	}
+}
+
+@Bench
+fun BenchCsvParse1kQuoted(b: ^testing.Bench) {
+	let src = BuildQuotedCsv(1000)
+	b.SetBytes(src.Len())
+	b.Iter { =>
+		match Parse(src) {
+			.Ok(rows) => b.Keep(rows.Len())
+			.Err(_) => panic "unexpected parse error"
+		}
+	}
+}
+
+@Bench
+fun BenchCsvFormat1kPlain(b: ^testing.Bench) {
+	let src = BuildPlainCsv(1000)
+	let rows = match Parse(src) {
+		.Ok(r) => r
+		.Err(_) => panic "setup parse error"
+	}
+	b.SetBytes(src.Len())
+	b.Iter { =>
+		match Format(rows) {
+			.Ok(out) => b.Keep(out.Len())
+			.Err(_) => panic "unexpected format error"
+		}
+	}
+}
+
+@Bench
+fun BenchCsvParseRecords1k(b: ^testing.Bench) {
+	let src = BuildPlainCsv(1000)
+	b.SetBytes(src.Len())
+	b.Iter { =>
+		match ParseRecords(src) {
+			.Ok(tbl) => b.Keep(tbl.Len())
+			.Err(_) => panic "unexpected parse records error"
+		}
+	}
+}
+
+@Bench
+fun BenchCsvFormatRecords1k(b: ^testing.Bench) {
+	let src = BuildPlainCsv(1000)
+	let tbl = match ParseRecords(src) {
+		.Ok(t) => t
+		.Err(_) => panic "setup parse records error"
+	}
+	b.SetBytes(src.Len())
+	b.Iter { =>
+		match FormatRecords(tbl.headers, tbl.rows) {
+			.Ok(out) => b.Keep(out.Len())
+			.Err(_) => panic "unexpected format records error"
+		}
+	}
+}
