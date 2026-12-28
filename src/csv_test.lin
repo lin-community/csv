@@ -651,6 +651,79 @@ fun TestStructuredCsvErrors(t: ^testing.Test) {
 	}
 }
 
+@Test
+fun TestSwarBoundaryAndAdversarialLengths(t: ^testing.Test) {
+	// Exercise 0/1/7/8/15/16/17B plain and quoted fields plus specials at every offset.
+	let lengths: List[I64] = [0, 1, 7, 8, 15, 16, 17, 23, 24, 25, 31, 32, 33]
+	for ln in lengths {
+		let plain = "a".Repeat(ln)
+		let row = [[plain, "b".Repeat(ln)]]
+		let enc = match Format(row) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail("format len=" + ln.ToString() + ": " + e.ToString())
+				""
+			}
+		}
+		let dec = MustParse(t, enc)
+		t.Equal(dec.Len(), 1)
+		t.Equal(dec[0].Len(), 2)
+		t.Equal(dec[0][0], plain)
+		t.Equal(dec[0][1], "b".Repeat(ln))
+
+		// Place delimiter, quote, LF, and CRLF at the tail of each length boundary.
+		let specials: List[String] = [",", "\"", "\n", "\r\n"]
+		for sp in specials {
+			let val = plain + sp + "z"
+			let qRow = [[val, "ok"]]
+			let qEnc = match Format(qRow) {
+				.Ok(s) => s
+				.Err(e) => {
+					t.Fail("format quoted len=" + ln.ToString() + ": " + e.ToString())
+					""
+				}
+			}
+			let qDec = MustParse(t, qEnc)
+			t.Equal(qDec.Len(), 1)
+			t.Equal(qDec[0][0], val)
+			t.Equal(qDec[0][1], "ok")
+
+			let crlfEnc = match FormatWith(qRow, Options{ useCrLf: true }) {
+				.Ok(s) => s
+				.Err(e) => {
+					t.Fail("format crlf len=" + ln.ToString() + ": " + e.ToString())
+					""
+				}
+			}
+			let crlfDec = MustParse(t, crlfEnc)
+			t.Equal(crlfDec.Len(), 1)
+			t.Equal(crlfDec[0][0], val)
+		}
+
+		// Bare CR at exact boundary offsets must be rejected.
+		let badCr = plain + "\r" + "end"
+		match Parse(badCr) {
+			.Ok(_) => t.Fail("expected bare CR error at offset " + ln.ToString())
+			.Err(e) => t.Assert(e.kind == .Parse, "expected Parse error")
+		}
+		// Stray quote at exact boundary offsets must be rejected.
+		let badQ = plain + "\"" + "end"
+		if ln > 0 {
+			match Parse(badQ) {
+				.Ok(_) => t.Fail("expected stray quote error at offset " + ln.ToString())
+				.Err(e) => t.Assert(e.kind == .Parse, "expected Parse error")
+			}
+		}
+	}
+
+	// Comment line spanning across 8-byte boundaries with CRLF.
+	let csrc = "# " + "c".Repeat(17) + "\r\n" + "k,v\r\n" + "1,2\r\n"
+	let cRows = MustParseWith(t, csrc, Options{ comment: b'#' })
+	t.Equal(cRows.Len(), 2)
+	t.Equal(cRows[0][0], "k")
+	t.Equal(cRows[1][1], "2")
+}
+
 @Bench
 fun BenchCsvParseAndFormat(b: ^testing.Bench) {
 	let sb = StringBuilder.New()
