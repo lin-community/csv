@@ -341,3 +341,257 @@ fun TestCsvStreamingAdversarialBoundsAndLimits(t: ^testing.Test) {
 		.Err(e) => t.Assert(e.kind == .InvalidInput)
 	}
 }
+
+@Test
+fun TestPythonCsvGoldenInteropAndRfc4180EdgeCases(t: ^testing.Test) {
+	// Cross-verified against Python `csv.reader(..., newline="")`
+	// 1. Quoted fields with embedded commas, CRLF, LF, escaped "", empty field, single comma, single quote
+	let pyQuoted = "\"a,b\",\"line1\r\nline2\",\"line3\nline4\",\"he said \"\"hi\"\"\"\r\n\"\",\",\",\"\"\"\",plain"
+	let rows1 = match Parse(pyQuoted) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Parse pyQuoted failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(rows1.Len(), 2)
+	t.Equal(rows1[0][0], "a,b")
+	t.Equal(rows1[0][1], "line1\r\nline2")
+	t.Equal(rows1[0][2], "line3\nline4")
+	t.Equal(rows1[0][3], #"he said "hi""#)
+	t.Equal(rows1[1][0], "")
+	t.Equal(rows1[1][1], ",")
+	t.Equal(rows1[1][2], "\"")
+	t.Equal(rows1[1][3], "plain")
+
+	// Streaming Reader must produce identical result to batch Parse
+	let stream1 = match ParseDialect(pyQuoted, CsvDialect.Default()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ParseDialect pyQuoted failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(stream1.Len(), 2)
+	t.Equal(stream1[0][1], rows1[0][1])
+	t.Equal(stream1[0][3], rows1[0][3])
+	t.Equal(stream1[1][2], rows1[1][2])
+
+	// 2. Trailing newline vs no trailing newline + UTF-8 BOM + UTF-8 emoji/CJK
+	let withNl = #"﻿name,city,note\#nAlice,北京,"Hello, 世界! 🚀"\#n"#
+	let noNl = #"﻿name,city,note\#nAlice,北京,"Hello, 世界! 🚀""#
+	let rWith = match Parse(withNl) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let rWithout = match Parse(noNl) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rWith.Len(), 2)
+	t.Equal(rWithout.Len(), 2)
+	t.Equal(rWith[0][0], "name")
+	t.Equal(rWith[1][1], "北京")
+	t.Equal(rWith[1][2], "Hello, 世界! 🚀")
+	t.Equal(rWithout[1][2], rWith[1][2])
+
+	// 3. Custom delimiters (\t and ;) + uneven column counts matching Python csv.reader
+	let tsv = "k1\tk2\tk3\n\"a\tb\"\t\"c\"\"d\"\te"
+	let rTsv = match ParseDialect(tsv, CsvDialect.Tsv()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rTsv.Len(), 2)
+	t.Equal(rTsv[1][0], "a\tb")
+	t.Equal(rTsv[1][1], "c\"d")
+	t.Equal(rTsv[1][2], "e")
+
+	let semi = #"a;b;c\#n"1;2";3;"4""5""#
+	let rSemi = match ParseDialect(semi, CsvDialect.Semicolon()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rSemi.Len(), 2)
+	t.Equal(rSemi[1][0], "1;2")
+	t.Equal(rSemi[1][2], "4\"5")
+
+	let uneven = "a,b,c\n1,2\n3,4,5,6\n7"
+	let rUneven = match ParseWith(uneven, Options{ allowVariableFields: true }) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rUneven.Len(), 4)
+	t.Equal(rUneven[0].Len(), 3)
+	t.Equal(rUneven[1].Len(), 2)
+	t.Equal(rUneven[2].Len(), 4)
+	t.Equal(rUneven[3].Len(), 1)
+}
+
+@Test
+fun TestSecurityMaxFieldRecordFieldsCapsAndMalformedQuotes(t: ^testing.Test) {
+	// 1. Regression: escaped quote at start followed by huge tail MUST fail closed BEFORE allocating huge escapeBuf!
+	let bombBuf = List[U8].WithCapacity(4096)
+	bombBuf.Push(b'"')
+	bombBuf.Push(b'"')
+	bombBuf.Push(b'"')
+	var i: I64 = 0
+	for i < 4000 {
+		bombBuf.Push(b'x')
+		i += 1
+	}
+	bombBuf.Push(b'"')
+	let escapedFieldBomb = String.FromBytes(bombBuf)
+
+	match ParseDialect(escapedFieldBomb, CsvDialect{ maxFieldBytes: 16 }) {
+		.Ok(_) => t.Fail("escaped quoted field exceeding maxFieldBytes must fail in streaming Reader")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+	match ParseWith(escapedFieldBomb, Options{ maxFieldBytes: 16 }) {
+		.Ok(_) => t.Fail("escaped quoted field exceeding maxFieldBytes must fail in ParseWith")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+
+	// 2. maxRecordBytes cap across multiple small fields (each field <= maxFieldBytes, row total > maxRecordBytes)
+	let wideRow = "aaaa,bbbb,cccc,dddd\n"
+	match ParseDialect(wideRow, CsvDialect{ maxFieldBytes: 8; maxRecordBytes: 10 }) {
+		.Ok(_) => t.Fail("row exceeding maxRecordBytes must fail in Reader")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+	match ParseWith(wideRow, Options{ maxFieldBytes: 8; maxRecordBytes: 10 }) {
+		.Ok(_) => t.Fail("row exceeding maxRecordBytes must fail in ParseWith")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+	// Exact boundary succeeds (16 bytes across 4 fields == maxRecordBytes)
+	t.Assert(ParseDialect(wideRow, CsvDialect{ maxFieldBytes: 4; maxRecordBytes: 16 }).Ok() != .None)
+	t.Assert(ParseWith(wideRow, Options{ maxFieldBytes: 4; maxRecordBytes: 16 }).Ok() != .None)
+
+	// 3. maxFieldsPerRow in both ParseWith and ParseDialect
+	match ParseWith("1,2,3,4\n", Options{ maxFieldsPerRow: 3 }) {
+		.Ok(_) => t.Fail("ParseWith maxFieldsPerRow exceeded must fail")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+
+	// 4. Negative DoS config caps rejected cleanly with InvalidConfig
+	match ParseWith("a,b\n", Options{ maxRecordBytes: -1 }) {
+		.Ok(_) => t.Fail("negative maxRecordBytes must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig)
+	}
+	match ParseDialect("a,b\n", CsvDialect{ maxRecordBytes: -5 }) {
+		.Ok(_) => t.Fail("negative dialect maxRecordBytes must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig)
+	}
+
+	// 5. Unclosed quote and bare quote inside unquoted field rejected in strict mode
+	match Parse("a,\"unclosed\nb,c") {
+		.Ok(_) => t.Fail("unclosed quote must fail")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+	match Parse("a,b\"c,d\n") {
+		.Ok(_) => t.Fail("bare quote in unquoted field must fail in strict mode")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+}
+
+fun CsvRaceWorker(sharedCsv: String, iters: I64) -> Bool {
+	let badUnclosed = "a,\"oops"
+	let badLimit = "1234567890,abcdef"
+	var ok = true
+	var i: I64 = 0
+	for i < iters {
+		match Parse(sharedCsv) {
+			.Ok(rows) => {
+				if rows.Len() != 3 || rows[1][2] != #"Hello, "World"\#nLine2"# {
+					ok = false
+				}
+				if i % 10 == 0 {
+					match Format(rows) {
+						.Ok(s) => {
+							if s.Len() == 0 {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		if i % 8 == 0 {
+			match Reader.Default(sharedCsv) {
+				.Ok(rd0) => {
+					var rd = rd0
+					let buf: List[String] = []
+					var count: I64 = 0
+					for true {
+						match rd.NextInto(buf) {
+							.Ok(hasRow) => {
+								if !hasRow {
+									break
+								}
+								count += 1
+							}
+							.Err(_) => {
+								ok = false
+								break
+							}
+						}
+					}
+					if count != 3 {
+						ok = false
+					}
+				}
+				.Err(_) => {
+					ok = false
+				}
+			}
+		}
+		if i % 15 == 0 {
+			if Parse(badUnclosed).Ok() != .None {
+				ok = false
+			}
+			if ParseDialect(badLimit, CsvDialect{ maxRecordBytes: 8 }).Ok() != .None {
+				ok = false
+			}
+		}
+		i += 1
+	}
+	ok
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentCsvRaceStress(t: ^testing.Test) {
+	let sharedCsv = "﻿id,name,bio\r\n1,Alice,\"Hello, \"\"World\"\"\nLine2\"\r\n2,Bob,\"北京, 🚀\"\r\n"
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 8 {
+		tasks.Push(spawn CsvRaceWorker(sharedCsv, 160))
+		w += 1
+	}
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "8 concurrent csv workers passed race stress")
+}

@@ -13,6 +13,7 @@ pub struct CsvDialect {
 	pub lazyQuotes: Bool = false
 	pub maxFieldsPerRow: I64 = 0
 	pub maxFieldBytes: I64 = 0
+	pub maxRecordBytes: I64 = 0
 }
 
 def CsvDialect {
@@ -48,6 +49,9 @@ def CsvDialect {
 			trimFields: false
 			allowVariableFields: opts.allowVariableFields
 			lazyQuotes: false
+			maxFieldsPerRow: opts.maxFieldsPerRow
+			maxFieldBytes: opts.maxFieldBytes
+			maxRecordBytes: opts.maxRecordBytes
 		}
 	}
 
@@ -87,6 +91,9 @@ def CsvDialect {
 		}
 		if self.maxFieldBytes < 0 {
 			return .Err(CsvError.New(.InvalidConfig, "csv: maxFieldBytes cannot be negative"))
+		}
+		if self.maxRecordBytes < 0 {
+			return .Err(CsvError.New(.InvalidConfig, "csv: maxRecordBytes cannot be negative"))
 		}
 		.Ok(.())
 	}

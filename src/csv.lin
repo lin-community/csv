@@ -16,6 +16,9 @@ pub struct Options {
 	pub trimLeadingSpace: Bool = false
 	pub allowVariableFields: Bool = false
 	pub comment: U8 = 0 as U8
+	pub maxFieldsPerRow: I64 = 0
+	pub maxFieldBytes: I64 = 0
+	pub maxRecordBytes: I64 = 0
 }
 
 def Options {
@@ -95,6 +98,15 @@ fun ValidateOptions(opts: Options) -> Bool ! CsvError {
 			return .Err(CsvError.New(.InvalidConfig, "csv: invalid comment character"))
 		}
 	}
+	if opts.maxFieldsPerRow < 0 {
+		return .Err(CsvError.New(.InvalidConfig, "csv: maxFieldsPerRow cannot be negative"))
+	}
+	if opts.maxFieldBytes < 0 {
+		return .Err(CsvError.New(.InvalidConfig, "csv: maxFieldBytes cannot be negative"))
+	}
+	if opts.maxRecordBytes < 0 {
+		return .Err(CsvError.New(.InvalidConfig, "csv: maxRecordBytes cannot be negative"))
+	}
 	.Ok(true)
 }
 
@@ -138,6 +150,9 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 	}
 	var expectedFields: I64 = -1
 	let delim = opts.delimiter
+	let maxFields = opts.maxFieldsPerRow
+	let maxFieldBytes = opts.maxFieldBytes
+	let maxRecordBytes = opts.maxRecordBytes
 	var escapeBuf: List[U8] = []
 	var escapeInited = false
 
@@ -193,9 +208,13 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 					4
 				}
 				let row: List[String] = List[String].WithCapacity(rowCap)
+				var recordBytes: I64 = 0
 				var recordDone = false
 
 				for !recordDone {
+					if maxFields > 0 && row.Len() >= maxFields {
+						return .Err(CsvError.New(.Parse, "csv: row at line " + recordLine.ToString() + " exceeds maxFieldsPerRow"))
+					}
 					if opts.trimLeadingSpace {
 						for pos < n {
 							let sp = *(ip + pos)
@@ -226,6 +245,14 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 								pos += 1
 								col += 1
 								if pos < n && *(ip + pos) == b'"' {
+									let segLen = quotePos - segStart
+									let nextLen = (if hasEscaped { escapeBuf.Len() } else { 0 }) + segLen + 1
+									if maxFieldBytes > 0 && nextLen > maxFieldBytes {
+										return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+									}
+									if maxRecordBytes > 0 && recordBytes + nextLen > maxRecordBytes {
+										return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+									}
 									if !hasEscaped {
 										hasEscaped = true
 										if !escapeInited {
@@ -234,7 +261,7 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 										}
 										escapeBuf.Clear()
 									}
-									if quotePos > segStart {
+									if segLen > 0 {
 										escapeBuf.AppendSlice(bytes[segStart..quotePos])
 									}
 									escapeBuf.Push(b'"')
@@ -258,6 +285,19 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 								pos += 1
 								col += 1
 							}
+							if maxFieldBytes > 0 || maxRecordBytes > 0 {
+								let curLen = if hasEscaped {
+									escapeBuf.Len() + (pos - segStart)
+								} else {
+									pos - contentStart
+								}
+								if maxFieldBytes > 0 && curLen > maxFieldBytes {
+									return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+								}
+								if maxRecordBytes > 0 && recordBytes + curLen > maxRecordBytes {
+									return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+								}
+							}
 						}
 
 						if !closed {
@@ -269,11 +309,28 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 						}
 
 						if hasEscaped {
-							if closeEnd > segStart {
+							let tailLen = closeEnd - segStart
+							let finalLen = escapeBuf.Len() + tailLen
+							if maxFieldBytes > 0 && finalLen > maxFieldBytes {
+								return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+							}
+							if maxRecordBytes > 0 && recordBytes + finalLen > maxRecordBytes {
+								return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+							}
+							if tailLen > 0 {
 								escapeBuf.AppendSlice(bytes[segStart..closeEnd])
 							}
+							recordBytes += finalLen
 							row.Push(String.FromBytes(escapeBuf))
 						} else {
+							let flen = closeEnd - contentStart
+							if maxFieldBytes > 0 && flen > maxFieldBytes {
+								return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+							}
+							if maxRecordBytes > 0 && recordBytes + flen > maxRecordBytes {
+								return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+							}
+							recordBytes += flen
 							row.Push(input.Slice(contentStart, closeEnd))
 						}
 
@@ -305,8 +362,22 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 								break
 							}
 							pos += 1
+							if maxFieldBytes > 0 && pos - start > maxFieldBytes {
+								return .Err(CsvError.New(.Parse, "csv: field exceeds maxFieldBytes"))
+							}
+							if maxRecordBytes > 0 && recordBytes + (pos - start) > maxRecordBytes {
+								return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+							}
 						}
 						col += pos - start
+						let flen = pos - start
+						if maxFieldBytes > 0 && flen > maxFieldBytes {
+							return .Err(CsvError.New(.Parse, "csv: field exceeds maxFieldBytes"))
+						}
+						if maxRecordBytes > 0 && recordBytes + flen > maxRecordBytes {
+							return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+						}
+						recordBytes += flen
 						if pos >= n {
 							row.Push(input.Slice(start, pos))
 							recordDone = true
