@@ -1,0 +1,359 @@
+//! Header-indexed typed CSV `Row` helpers (`GetString`, `GetI64`, `GetF64`, `GetBool`).
+
+const CSV_I64_MAX: I64 = 9223372036854775807
+const CSV_I64_MAX_DIV10: I64 = 922337203685477580
+const CSV_I64_MAX_MOD10: I64 = 7
+const CSV_I64_MIN_MOD10: I64 = 8
+
+/// Pre-indexed CSV header map shared across rows for O(1) column lookup without per-row map allocation.
+pub struct HeaderIndex {
+	headers: List[String]
+	indexByName: Map[String, I64]
+}
+
+def HeaderIndex {
+	/// Builds a `HeaderIndex` from `headers`, rejecting duplicate column names.
+	pub fun New(headers: List[String]) -> HeaderIndex ! CsvError {
+		let idxMap: Map[String, I64] = Map[String, I64].WithCapacity(headers.Len())
+		let copyHeaders = List[String].WithCapacity(headers.Len())
+		var i: I64 = 0
+		for i < headers.Len() {
+			let h = headers[i]
+			if idxMap.Has(h) {
+				return .Err(CsvError.New(.InvalidInput, "csv: duplicate header column \"" + h + "\""))
+			}
+			idxMap.Set(h, i)
+			copyHeaders.Push(h)
+			i += 1
+		}
+		.Ok(HeaderIndex{ headers: copyHeaders; indexByName: idxMap })
+	}
+
+	/// Returns the ordered column header names.
+	pub fun Headers(self) -> List[String] {
+		self.headers
+	}
+
+	/// Returns the number of columns in this header index.
+	pub fun Len(self) -> I64 {
+		self.headers.Len()
+	}
+
+	/// Returns `true` if `name` is present in the header index.
+	pub fun Has(self, name: String) -> Bool {
+		self.indexByName.Has(name)
+	}
+
+	/// Returns the 0-based column index of `name`, or `.None` if absent.
+	pub fun IndexOf(self, name: String) -> ?I64 {
+		self.indexByName.Get(name)
+	}
+}
+
+@NoGC
+fun IsAsciiSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fun TrimAscii(s: String) -> String {
+	let n = s.Len()
+	var start: I64 = 0
+	for start < n && IsAsciiSpace(s.ByteAt(start)) {
+		start += 1
+	}
+	var end = n
+	for end > start && IsAsciiSpace(s.ByteAt(end - 1)) {
+		end -= 1
+	}
+	if start == 0 && end == n {
+		return s
+	}
+	s.Slice(start, end)
+}
+
+@NoGC
+fun ToLowerAsciiByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' {
+		return (b as I64 + 32) as U8
+	}
+	b
+}
+
+fun EqualsAsciiIgnoreCase(a: String, lit: String) -> Bool {
+	if a.Len() != lit.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if ToLowerAsciiByte(a.ByteAt(i)) != lit.ByteAt(i) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Strictly parses a base-10 signed 64-bit integer, rejecting overflow and trailing garbage.
+pub fun ParseStrictI64(raw: String) -> I64 ! CsvError {
+	let s = TrimAscii(raw)
+	let n = s.Len()
+	if n == 0 {
+		return .Err(CsvError.New(.Parse, "csv: empty integer field"))
+	}
+	var pos: I64 = 0
+	var neg = false
+	let first = s.ByteAt(0)
+	if first == b'-' {
+		neg = true
+		pos = 1
+	} else if first == b'+' {
+		pos = 1
+	}
+	if pos >= n {
+		return .Err(CsvError.New(.Parse, "csv: invalid integer \"" + raw + "\""))
+	}
+
+	// Accumulate magnitude safely in negative space for exact I64_MIN (-9223372036854775808) support.
+	var acc: I64 = 0
+	var seenDigit = false
+	for pos < n {
+		let b = s.ByteAt(pos)
+		if b < b'0' || b > b'9' {
+			return .Err(CsvError.New(.Parse, "csv: invalid integer \"" + raw + "\""))
+		}
+		seenDigit = true
+		let d = (b - b'0') as I64
+		if neg {
+			if acc < -CSV_I64_MAX_DIV10 || (acc == -CSV_I64_MAX_DIV10 && d > CSV_I64_MIN_MOD10) {
+				return .Err(CsvError.New(.Parse, "csv: integer underflow \"" + raw + "\""))
+			}
+			acc = acc * 10 - d
+		} else {
+			if acc > CSV_I64_MAX_DIV10 || (acc == CSV_I64_MAX_DIV10 && d > CSV_I64_MAX_MOD10) {
+				return .Err(CsvError.New(.Parse, "csv: integer overflow \"" + raw + "\""))
+			}
+			acc = acc * 10 + d
+		}
+		pos += 1
+	}
+	if !seenDigit {
+		return .Err(CsvError.New(.Parse, "csv: invalid integer \"" + raw + "\""))
+	}
+	.Ok(acc)
+}
+
+/// Strictly parses a base-10 floating-point number (optional sign, decimal fraction, and `e`/`E` exponent).
+pub fun ParseStrictF64(raw: String) -> F64 ! CsvError {
+	let s = TrimAscii(raw)
+	let n = s.Len()
+	if n == 0 {
+		return .Err(CsvError.New(.Parse, "csv: empty float field"))
+	}
+	var pos: I64 = 0
+	var neg = false
+	let first = s.ByteAt(0)
+	if first == b'-' {
+		neg = true
+		pos = 1
+	} else if first == b'+' {
+		pos = 1
+	}
+	if pos >= n {
+		return .Err(CsvError.New(.Parse, "csv: invalid float \"" + raw + "\""))
+	}
+
+	var value: F64 = 0.0
+	var digits: I64 = 0
+	for pos < n {
+		let b = s.ByteAt(pos)
+		if b >= b'0' && b <= b'9' {
+			value = value * 10.0 + (b - b'0') as F64
+			digits += 1
+			pos += 1
+		} else {
+			break
+		}
+	}
+
+	if pos < n && s.ByteAt(pos) == b'.' {
+		pos += 1
+		var scale: F64 = 0.1
+		for pos < n {
+			let b = s.ByteAt(pos)
+			if b >= b'0' && b <= b'9' {
+				value += (b - b'0') as F64 * scale
+				scale *= 0.1
+				digits += 1
+				pos += 1
+			} else {
+				break
+			}
+		}
+	}
+
+	if digits == 0 {
+		return .Err(CsvError.New(.Parse, "csv: invalid float \"" + raw + "\""))
+	}
+
+	if pos < n && (s.ByteAt(pos) == b'e' || s.ByteAt(pos) == b'E') {
+		pos += 1
+		var expNeg = false
+		if pos < n && s.ByteAt(pos) == b'-' {
+			expNeg = true
+			pos += 1
+		} else if pos < n && s.ByteAt(pos) == b'+' {
+			pos += 1
+		}
+		var expVal: I64 = 0
+		var expDigits: I64 = 0
+		for pos < n {
+			let b = s.ByteAt(pos)
+			if b >= b'0' && b <= b'9' {
+				if expVal < 10000 {
+					expVal = expVal * 10 + (b - b'0') as I64
+				}
+				expDigits += 1
+				pos += 1
+			} else {
+				break
+			}
+		}
+		if expDigits == 0 {
+			return .Err(CsvError.New(.Parse, "csv: invalid float exponent \"" + raw + "\""))
+		}
+		if expVal > 308 {
+			return .Err(CsvError.New(.Parse, "csv: float exponent out of range \"" + raw + "\""))
+		}
+		var mult: F64 = 1.0
+		var base: F64 = 10.0
+		var e = expVal
+		for e > 0 {
+			if (e & 1) == 1 {
+				mult *= base
+			}
+			base *= base
+			e = e >> 1
+		}
+		if expNeg {
+			value /= mult
+		} else {
+			value *= mult
+		}
+	}
+
+	if pos != n {
+		return .Err(CsvError.New(.Parse, "csv: invalid float \"" + raw + "\""))
+	}
+	if neg {
+		value = -value
+	}
+	.Ok(value)
+}
+
+/// Strictly parses a boolean field (`true`/`false`, `1`/`0`, `yes`/`no`, `t`/`f`, `y`/`n`, case-insensitive).
+pub fun ParseStrictBool(raw: String) -> Bool ! CsvError {
+	let s = TrimAscii(raw)
+	if EqualsAsciiIgnoreCase(s, "true") || EqualsAsciiIgnoreCase(s, "1") ||
+			EqualsAsciiIgnoreCase(s, "yes") || EqualsAsciiIgnoreCase(s, "t") ||
+			EqualsAsciiIgnoreCase(s, "y") {
+		return .Ok(true)
+	}
+	if EqualsAsciiIgnoreCase(s, "false") || EqualsAsciiIgnoreCase(s, "0") ||
+			EqualsAsciiIgnoreCase(s, "no") || EqualsAsciiIgnoreCase(s, "f") ||
+			EqualsAsciiIgnoreCase(s, "n") {
+		return .Ok(false)
+	}
+	.Err(CsvError.New(.Parse, "csv: invalid boolean \"" + raw + "\""))
+}
+
+/// Header-aware CSV row providing typed getters (`GetString`, `GetI64`, `GetF64`, `GetBool`).
+pub struct Row {
+	headers: HeaderIndex
+	fields: List[String]
+}
+
+def Row {
+	/// Constructs a `Row` bound to `headers` and a field slice `fields`.
+	pub fun New(headers: HeaderIndex, fields: List[String]) -> Row {
+		Row{ headers: headers; fields: fields }
+	}
+
+	/// Returns the number of fields in this row.
+	pub fun Len(self) -> I64 {
+		self.fields.Len()
+	}
+
+	/// Returns the underlying list of raw field strings.
+	pub fun Fields(self) -> List[String] {
+		self.fields
+	}
+
+	/// Returns `true` if column `name` exists in the header index and is populated in this row.
+	pub fun Has(self, name: String) -> Bool {
+		match self.headers.IndexOf(name) {
+			.Some(idx) => idx >= 0 && idx < self.fields.Len()
+			.None => false
+		}
+	}
+
+	/// Returns the field string at 0-based column index `idx`.
+	pub fun GetStringAt(self, idx: I64) -> String ! CsvError {
+		if idx < 0 || idx >= self.fields.Len() {
+			return .Err(CsvError.New(.InvalidInput, "csv: column index out of range: " + idx.ToString()))
+		}
+		.Ok(self.fields[idx])
+	}
+
+	/// Returns the string value for column `name`, or an error if the column is missing.
+	pub fun GetString(self, name: String) -> String ! CsvError {
+		let idx = match self.headers.IndexOf(name) {
+			.Some(i) => i
+			.None => return .Err(CsvError.New(.InvalidInput, "csv: unknown column \"" + name + "\""))
+		}
+		self.GetStringAt(idx)
+	}
+
+	/// Returns the string value for column `name`, or `fallback` if missing.
+	pub fun GetStringOr(self, name: String, fallback: String) -> String {
+		match self.GetString(name) {
+			.Ok(v) => v
+			.Err(_) => fallback
+		}
+	}
+
+	/// Parses the field at 0-based index `idx` as a strict `I64`.
+	pub fun GetI64At(self, idx: I64) -> I64 ! CsvError {
+		let raw = try self.GetStringAt(idx)
+		ParseStrictI64(raw)
+	}
+
+	/// Parses column `name` as a strict `I64`.
+	pub fun GetI64(self, name: String) -> I64 ! CsvError {
+		let raw = try self.GetString(name)
+		ParseStrictI64(raw)
+	}
+
+	/// Parses the field at 0-based index `idx` as a strict `F64`.
+	pub fun GetF64At(self, idx: I64) -> F64 ! CsvError {
+		let raw = try self.GetStringAt(idx)
+		ParseStrictF64(raw)
+	}
+
+	/// Parses column `name` as a strict `F64`.
+	pub fun GetF64(self, name: String) -> F64 ! CsvError {
+		let raw = try self.GetString(name)
+		ParseStrictF64(raw)
+	}
+
+	/// Parses the field at 0-based index `idx` as a strict `Bool`.
+	pub fun GetBoolAt(self, idx: I64) -> Bool ! CsvError {
+		let raw = try self.GetStringAt(idx)
+		ParseStrictBool(raw)
+	}
+
+	/// Parses column `name` as a strict `Bool`.
+	pub fun GetBool(self, name: String) -> Bool ! CsvError {
+		let raw = try self.GetString(name)
+		ParseStrictBool(raw)
+	}
+}

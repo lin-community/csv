@@ -1,0 +1,594 @@
+//! Streaming, low-allocation CSV `Reader` and `Writer` supporting `CsvDialect` and typed `Row` iteration.
+
+/// Pull-based streaming CSV reader supporting custom `CsvDialect` and low-allocation row reuse.
+pub struct Reader {
+	input: String
+	dialect: CsvDialect
+	pos: I64
+	line: I64
+	col: I64
+	expectedFields: I64
+	rowsRead: I64
+	escapeBuf: List[U8]
+}
+
+@NoGC
+fun TrimUnquotedRange(input: String, start: I64, end: I64, delim: U8) -> struct(I64, I64) {
+	var s = start
+	var e = end
+	for s < e {
+		let b = input.ByteAt(s)
+		if (b == b' ' || b == b'\t') && b != delim {
+			s += 1
+		} else {
+			break
+		}
+	}
+	for e > s {
+		let b = input.ByteAt(e - 1)
+		if (b == b' ' || b == b'\t') && b != delim {
+			e -= 1
+		} else {
+			break
+		}
+	}
+	.(s, e)
+}
+
+def Reader {
+	/// Creates a streaming `Reader` over `input` using `dialect`.
+	pub fun New(input: String, dialect: CsvDialect) -> Reader ! CsvError {
+		try dialect.Validate()
+		let startPos: I64 = if HasUtf8Bom(input) { UTF8_BOM_LEN } else { 0 }
+		.Ok(Reader{
+			input: input
+			dialect: dialect
+			pos: startPos
+			line: 1
+			col: 1
+			expectedFields: -1
+			rowsRead: 0
+			escapeBuf: List[U8].WithCapacity(64)
+		})
+	}
+
+	/// Creates a streaming `Reader` over `input` using `CsvDialect.Default()`.
+	pub fun Default(input: String) -> Reader ! CsvError {
+		Reader.New(input, CsvDialect.Default())
+	}
+
+	/// Returns the 1-based line number of the reader's current cursor.
+	pub fun Line(self) -> I64 {
+		self.line
+	}
+
+	/// Returns the total number of non-empty, non-comment rows yielded so far.
+	pub fun RowCount(self) -> I64 {
+		self.rowsRead
+	}
+
+	/// Reads the next CSV record directly into caller-provided `out` (cleared before filling),
+	/// returning `true` if a row was read or `false` at EOF. Reusing `out` avoids per-row `List` allocations.
+	pub fun NextInto(var self, out: List[String]) -> Bool ! CsvError {
+		out.Clear()
+		let input = self.input
+		let n = input.Len()
+		let bytes = input.Bytes()
+		let d = self.dialect
+		let delim = d.delimiter
+		let quote = d.quote
+		let escape = d.escape
+		let useBackslashEscape = escape != 0 as U8 && escape != quote
+		let comment = d.comment
+		let maxFields = d.maxFieldsPerRow
+		let maxFieldBytes = d.maxFieldBytes
+
+		// Skip blank lines and comment lines.
+		for self.pos < n {
+			let b0 = input.ByteAt(self.pos)
+			if b0 == b'\n' {
+				self.pos += 1
+				self.line += 1
+				self.col = 1
+				continue
+			}
+			if b0 == b'\r' && n - self.pos >= 2 && input.ByteAt(self.pos + 1) == b'\n' {
+				self.pos += 2
+				self.line += 1
+				self.col = 1
+				continue
+			}
+			if comment != 0 as U8 && b0 == comment {
+				self.pos += 1
+				self.col += 1
+				for self.pos < n {
+					let cb = input.ByteAt(self.pos)
+					if cb == b'\n' {
+						self.pos += 1
+						self.line += 1
+						self.col = 1
+						break
+					}
+					if cb == b'\r' && n - self.pos >= 2 && input.ByteAt(self.pos + 1) == b'\n' {
+						self.pos += 2
+						self.line += 1
+						self.col = 1
+						break
+					}
+					self.pos += 1
+					self.col += 1
+				}
+				continue
+			}
+			break
+		}
+
+		if self.pos >= n {
+			return .Ok(false)
+		}
+
+		let recordLine = self.line
+		var recordDone = false
+		for !recordDone {
+			if maxFields > 0 && out.Len() >= maxFields {
+				return .Err(CsvError.New(.Parse, "csv: row at line " + recordLine.ToString() + " exceeds maxFieldsPerRow"))
+			}
+
+			if d.trimLeadingSpace || d.trimFields {
+				for self.pos < n {
+					let sp = input.ByteAt(self.pos)
+					if (sp == b' ' || sp == b'\t') && sp != delim {
+						self.pos += 1
+						self.col += 1
+					} else {
+						break
+					}
+				}
+			}
+
+			if self.pos < n && input.ByteAt(self.pos) == quote {
+				let quoteLine = self.line
+				let quoteCol = self.col
+				self.pos += 1
+				self.col += 1
+				let contentStart = self.pos
+				var segStart = self.pos
+				var hasEscaped = false
+				var closed = false
+				var closeEnd = self.pos
+
+				for self.pos < n {
+					let qb = input.ByteAt(self.pos)
+					if useBackslashEscape && qb == escape {
+						let escPos = self.pos
+						if n - self.pos < 2 {
+							let msg = "csv: dangling escape in quoted field starting at line " +
+								quoteLine.ToString() + ", column " + quoteCol.ToString()
+							return .Err(CsvError.New(.Parse, msg))
+						}
+						if !hasEscaped {
+							hasEscaped = true
+							self.escapeBuf.Clear()
+						}
+						if escPos > segStart {
+							self.escapeBuf.AppendSlice(bytes[segStart..escPos])
+						}
+						let nextByte = input.ByteAt(self.pos + 1)
+						self.escapeBuf.Push(nextByte)
+						if maxFieldBytes > 0 && self.escapeBuf.Len() > maxFieldBytes {
+							return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+						}
+						self.pos += 2
+						if nextByte == b'\n' {
+							self.line += 1
+							self.col = 1
+						} else {
+							self.col += 2
+						}
+						segStart = self.pos
+					} else if qb == quote {
+						let quotePos = self.pos
+						self.pos += 1
+						self.col += 1
+						if !useBackslashEscape && self.pos < n && input.ByteAt(self.pos) == quote {
+							if !hasEscaped {
+								hasEscaped = true
+								self.escapeBuf.Clear()
+							}
+							if quotePos > segStart {
+								self.escapeBuf.AppendSlice(bytes[segStart..quotePos])
+							}
+							self.escapeBuf.Push(quote)
+							if maxFieldBytes > 0 && self.escapeBuf.Len() > maxFieldBytes {
+								return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+							}
+							self.pos += 1
+							self.col += 1
+							segStart = self.pos
+						} else {
+							closeEnd = quotePos
+							closed = true
+							break
+						}
+					} else if qb == b'\r' && n - self.pos >= 2 && input.ByteAt(self.pos + 1) == b'\n' {
+						self.pos += 2
+						self.line += 1
+						self.col = 1
+					} else if qb == b'\n' {
+						self.pos += 1
+						self.line += 1
+						self.col = 1
+					} else {
+						self.pos += 1
+						self.col += 1
+					}
+					if maxFieldBytes > 0 && !hasEscaped && self.pos - contentStart > maxFieldBytes {
+						return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+					}
+				}
+
+				if !closed {
+					let msg = "csv: unclosed quoted field starting at line " + quoteLine.ToString() +
+						", column " + quoteCol.ToString() + " (unexpected EOF at line " +
+						self.line.ToString() + ", column " + self.col.ToString() + ")"
+					return .Err(CsvError.New(.Parse, msg))
+				}
+
+				if hasEscaped {
+					if closeEnd > segStart {
+						self.escapeBuf.AppendSlice(bytes[segStart..closeEnd])
+					}
+					if maxFieldBytes > 0 && self.escapeBuf.Len() > maxFieldBytes {
+						return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+					}
+					out.Push(String.FromBytes(self.escapeBuf))
+				} else {
+					let flen = closeEnd - contentStart
+					if maxFieldBytes > 0 && flen > maxFieldBytes {
+						return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+					}
+					out.Push(input.Slice(contentStart, closeEnd))
+				}
+
+				// Allow trailing whitespace after closing quote when trimFields is enabled.
+				if d.trimFields {
+					for self.pos < n {
+						let sp = input.ByteAt(self.pos)
+						if (sp == b' ' || sp == b'\t') && sp != delim {
+							self.pos += 1
+							self.col += 1
+						} else {
+							break
+						}
+					}
+				}
+
+				if self.pos >= n {
+					recordDone = true
+				} else if input.ByteAt(self.pos) == delim {
+					self.pos += 1
+					self.col += 1
+				} else if input.ByteAt(self.pos) == b'\n' {
+					self.pos += 1
+					self.line += 1
+					self.col = 1
+					recordDone = true
+				} else if input.ByteAt(self.pos) == b'\r' && n - self.pos >= 2 && input.ByteAt(self.pos + 1) == b'\n' {
+					self.pos += 2
+					self.line += 1
+					self.col = 1
+					recordDone = true
+				} else {
+					let msg = "csv: unexpected character after closing quote at line " +
+						self.line.ToString() + ", column " + self.col.ToString()
+					return .Err(CsvError.New(.Parse, msg))
+				}
+			} else {
+				let start = self.pos
+				for self.pos < n {
+					let ub = input.ByteAt(self.pos)
+					if ub == delim || ub == b'\n' || ub == b'\r' || (!d.lazyQuotes && ub == quote) {
+						break
+					}
+					self.pos += 1
+					if maxFieldBytes > 0 && self.pos - start > maxFieldBytes {
+						return .Err(CsvError.New(.Parse, "csv: field exceeds maxFieldBytes"))
+					}
+				}
+				let endPos = self.pos
+				self.col += endPos - start
+
+				let fieldStr = if d.trimFields {
+					let r = TrimUnquotedRange(input, start, endPos, delim)
+					input.Slice(r.0, r.1)
+				} else {
+					input.Slice(start, endPos)
+				}
+				if maxFieldBytes > 0 && fieldStr.Len() > maxFieldBytes {
+					return .Err(CsvError.New(.Parse, "csv: field exceeds maxFieldBytes"))
+				}
+
+				if self.pos >= n {
+					out.Push(fieldStr)
+					recordDone = true
+				} else {
+					let ub = input.ByteAt(self.pos)
+					if ub == delim {
+						out.Push(fieldStr)
+						self.pos += 1
+						self.col += 1
+					} else if ub == b'\n' {
+						out.Push(fieldStr)
+						self.pos += 1
+						self.line += 1
+						self.col = 1
+						recordDone = true
+					} else if ub == b'\r' && n - self.pos >= 2 && input.ByteAt(self.pos + 1) == b'\n' {
+						out.Push(fieldStr)
+						self.pos += 2
+						self.line += 1
+						self.col = 1
+						recordDone = true
+					} else if !d.lazyQuotes && ub == quote {
+						let msg = "csv: stray quote in unquoted field at line " + self.line.ToString() +
+							", column " + self.col.ToString()
+						return .Err(CsvError.New(.Parse, msg))
+					} else {
+						let msg = "csv: bare carriage return outside quoted field at line " +
+							self.line.ToString() + ", column " + self.col.ToString()
+						return .Err(CsvError.New(.Parse, msg))
+					}
+				}
+			}
+		}
+
+		if !d.allowVariableFields {
+			if self.expectedFields < 0 {
+				self.expectedFields = out.Len()
+			} else if out.Len() != self.expectedFields {
+				let msg = "csv: wrong number of fields at line " + recordLine.ToString() + ": expected " +
+					self.expectedFields.ToString() + ", got " + out.Len().ToString()
+				return .Err(CsvError.New(.Parse, msg))
+			}
+		}
+
+		self.rowsRead += 1
+		.Ok(true)
+	}
+
+	/// Reads the next CSV record as a freshly allocated `List[String]`, or `.None` at EOF.
+	pub fun Next(var self) -> ?List[String] ! CsvError {
+		let cap = if self.expectedFields > 0 {
+			self.expectedFields
+		} else {
+			4
+		}
+		let row = List[String].WithCapacity(cap)
+		let ok = try self.NextInto(row)
+		if !ok {
+			return .Ok(.None)
+		}
+		.Ok(.Some(row))
+	}
+
+	/// Reads the next row and compiles it into a `HeaderIndex` for typed `Row` lookups.
+	pub fun ReadHeader(var self) -> HeaderIndex ! CsvError {
+		match try self.Next() {
+			.Some(cols) => HeaderIndex.New(cols)
+			.None => .Err(CsvError.New(.InvalidInput, "csv: empty input has no header row"))
+		}
+	}
+
+	/// Reads the next data row bound to `headers`, returning `.None` at EOF.
+	pub fun NextRow(var self, headers: HeaderIndex) -> ?Row ! CsvError {
+		match try self.Next() {
+			.Some(fields) => .Ok(.Some(Row.New(headers, fields)))
+			.None => .Ok(.None)
+		}
+	}
+
+	/// Reads all remaining records into a `List[List[String]]`.
+	pub fun ReadAll(var self) -> List[List[String]] ! CsvError {
+		let rows: List[List[String]] = []
+		for true {
+			match try self.Next() {
+				.Some(r) => rows.Push(r)
+				.None => break
+			}
+		}
+		.Ok(rows)
+	}
+}
+
+@NoGC
+fun DialectFieldNeedsQuotes(field: String, colCount: I64, rowIdx: I64, colIdx: I64, dialect: CsvDialect) -> Bool {
+	let flen = field.Len()
+	if flen == 0 {
+		return colCount == 1
+	}
+	let first = field.ByteAt(0)
+	let last = field.ByteAt(flen - 1)
+	if first == b' ' || first == b'\t' || last == b' ' || last == b'\t' {
+		return true
+	}
+	if colIdx == 0 && dialect.comment != 0 as U8 && first == dialect.comment {
+		return true
+	}
+	if rowIdx == 0 && colIdx == 0 && flen >= UTF8_BOM_LEN && first == UTF8_BOM_0 &&
+			field.ByteAt(1) == UTF8_BOM_1 && field.ByteAt(2) == UTF8_BOM_2 {
+		return true
+	}
+	let delim = dialect.delimiter
+	let quote = dialect.quote
+	let esc = dialect.escape
+	let hasCustomEsc = esc != 0 as U8 && esc != quote
+	var i: I64 = 0
+	for i < flen {
+		let b = field.ByteAt(i)
+		if b == delim || b == quote || b == b'\r' || b == b'\n' || (hasCustomEsc && b == esc) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun AppendDialectField(buf: List[U8], field: String, colCount: I64, rowIdx: I64, colIdx: I64, dialect: CsvDialect) {
+	if !DialectFieldNeedsQuotes(field, colCount, rowIdx, colIdx, dialect) {
+		buf.AppendSlice(field.Bytes())
+		return
+	}
+	let quote = dialect.quote
+	let esc = dialect.escape
+	let useCustomEsc = esc != 0 as U8 && esc != quote
+	let flen = field.Len()
+	let bytes = field.Bytes()
+
+	buf.Push(quote)
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i < flen {
+		let b = field.ByteAt(i)
+		if useCustomEsc {
+			if b == quote || b == esc {
+				if i > segStart {
+					buf.AppendSlice(bytes[segStart..i])
+				}
+				buf.Push(esc)
+				buf.Push(b)
+				segStart = i + 1
+			}
+		} else {
+			if b == quote {
+				if i > segStart {
+					buf.AppendSlice(bytes[segStart..i])
+				}
+				buf.Push(quote)
+				buf.Push(quote)
+				segStart = i + 1
+			}
+		}
+		i += 1
+	}
+	if flen > segStart {
+		buf.AppendSlice(bytes[segStart..flen])
+	}
+	buf.Push(quote)
+}
+
+/// Streaming buffered CSV writer supporting configurable `CsvDialect` and chunked `Flush()`.
+pub struct Writer {
+	dialect: CsvDialect
+	buf: List[U8]
+	expectedCols: I64
+	rowsWritten: I64
+}
+
+def Writer {
+	/// Creates a streaming `Writer` configured with `dialect`.
+	pub fun New(dialect: CsvDialect) -> Writer ! CsvError {
+		Writer.WithCapacity(dialect, 256)
+	}
+
+	/// Creates a streaming `Writer` configured with `dialect` and pre-allocated buffer capacity.
+	pub fun WithCapacity(dialect: CsvDialect, capBytes: I64) -> Writer ! CsvError {
+		try dialect.Validate()
+		let cap = if capBytes > 0 { capBytes } else { 0 }
+		.Ok(Writer{
+			dialect: dialect
+			buf: List[U8].WithCapacity(cap)
+			expectedCols: -1
+			rowsWritten: 0
+		})
+	}
+
+	/// Creates a streaming `Writer` using `CsvDialect.Default()`.
+	pub fun Default() -> Writer {
+		Writer{
+			dialect: CsvDialect.Default()
+			buf: List[U8].WithCapacity(256)
+			expectedCols: -1
+			rowsWritten: 0
+		}
+	}
+
+	/// Validates unique header names and writes them as the header row.
+	pub fun WriteHeader(var self, headers: List[String]) -> Unit ! CsvError {
+		_ = try ValidateUniqueHeaders(headers)
+		self.WriteRow(headers)
+	}
+
+	/// Appends a single row of fields to the stream buffer according to `self.dialect`.
+	pub fun WriteRow(var self, fields: List[String]) -> Unit ! CsvError {
+		let cols = fields.Len()
+		if cols == 0 {
+			return .Err(CsvError.New(.InvalidInput, "csv: cannot format row with zero fields at row " + self.rowsWritten.ToString()))
+		}
+		if !self.dialect.allowVariableFields {
+			if self.expectedCols < 0 {
+				self.expectedCols = cols
+			} else if cols != self.expectedCols {
+				let msg = "csv: inconsistent field count at row " + self.rowsWritten.ToString() +
+					": expected " + self.expectedCols.ToString() + ", got " + cols.ToString()
+				return .Err(CsvError.New(.InvalidInput, msg))
+			}
+		}
+		let rowIdx = self.rowsWritten
+		let delim = self.dialect.delimiter
+		var c: I64 = 0
+		for c < cols {
+			if c > 0 {
+				self.buf.Push(delim)
+			}
+			AppendDialectField(self.buf, fields[c], cols, rowIdx, c, self.dialect)
+			c += 1
+		}
+		AppendLineEnding(self.buf, self.dialect.useCrLf)
+		self.rowsWritten += 1
+		.Ok(.())
+	}
+
+	/// Appends all rows in `rows` sequentially.
+	pub fun WriteRows(var self, rows: List[List[String]]) -> Unit ! CsvError {
+		var i: I64 = 0
+		for i < rows.Len() {
+			try self.WriteRow(rows[i])
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Appends a typed `Row`'s underlying fields.
+	pub fun WriteTypedRow(var self, row: Row) -> Unit ! CsvError {
+		self.WriteRow(row.Fields())
+	}
+
+	/// Returns the total number of rows written so far.
+	pub fun RowCount(self) -> I64 {
+		self.rowsWritten
+	}
+
+	/// Returns the number of buffered bytes pending `Flush()`.
+	pub fun Len(self) -> I64 {
+		self.buf.Len()
+	}
+
+	/// Returns a non-destructive `String` snapshot of currently buffered output.
+	pub fun String(self) -> String {
+		String.FromBytes(self.buf)
+	}
+
+	/// Returns the currently buffered CSV output and clears the internal buffer for the next chunk.
+	pub fun Flush(var self) -> String {
+		let out = String.FromBytes(self.buf)
+		self.buf.Clear()
+		out
+	}
+
+	/// Clears the buffer and resets row/column tracking so the writer can be reused for a new stream.
+	pub fun Clear(var self) {
+		self.buf.Clear()
+		self.expectedCols = -1
+		self.rowsWritten = 0
+	}
+}

@@ -3,8 +3,8 @@ name = "csv"
 version = "0.2.1"
 lin = ">=0.22.0"
 entry = "src"
-description = "Pure-Lin RFC 4180 CSV and TSV parser, serializer, and header-mapped record codec."
-description_zh = "纯 Lin 实现的 RFC 4180 CSV/TSV 解析器、序列化器与表头字典映射库。"
+description = "Pure-Lin RFC 4180 CSV/TSV library with configurable CsvDialect, typed header-aware Row helpers, and low-alloc streaming Reader/Writer."
+description_zh = "纯 Lin 实现的 RFC 4180 CSV/TSV 库，支持可配置 CsvDialect 方言、表头强类型 Row 与低分配流式 Reader/Writer。"
 license = "Apache-2.0"
 
 [dependencies]

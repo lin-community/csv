@@ -98,3 +98,75 @@ fun BenchCsvFormatRecords1k(b: ^testing.Bench) {
 		}
 	}
 }
+
+@Bench
+fun BenchCsvStreamNextInto1k(b: ^testing.Bench) {
+	let src = BuildPlainCsv(1000)
+	b.SetBytes(src.Len())
+	b.Iter { =>
+		var reader = match Reader.Default(src) {
+			.Ok(r) => r
+			.Err(_) => panic "setup reader error"
+		}
+		let row = List[String].WithCapacity(8)
+		var count: I64 = 0
+		for true {
+			match reader.NextInto(row) {
+				.Ok(true) => count += row.Len()
+				.Ok(false) => break
+				.Err(_) => panic "unexpected stream read error"
+			}
+		}
+		b.Keep(count)
+	}
+}
+
+@Bench
+fun BenchCsvStreamTypedRow1k(b: ^testing.Bench) {
+	let src = BuildPlainCsv(1000)
+	b.SetBytes(src.Len())
+	b.Iter { =>
+		var reader = match Reader.Default(src) {
+			.Ok(r) => r
+			.Err(_) => panic "setup reader error"
+		}
+		let headers = match reader.ReadHeader() {
+			.Ok(h) => h
+			.Err(_) => panic "setup header error"
+		}
+		var sum: I64 = 0
+		for true {
+			match reader.NextRow(headers) {
+				.Ok(.Some(row)) => {
+					match row.GetI64("score") {
+						.Ok(v) => sum += v
+						.Err(_) => panic "unexpected score parse error"
+					}
+				}
+				.Ok(.None) => break
+				.Err(_) => panic "unexpected row error"
+			}
+		}
+		b.Keep(sum)
+	}
+}
+
+@Bench
+fun BenchCsvStreamWrite1k(b: ^testing.Bench) {
+	let src = BuildPlainCsv(1000)
+	let rows = match Parse(src) {
+		.Ok(r) => r
+		.Err(_) => panic "setup parse error"
+	}
+	b.SetBytes(src.Len())
+	b.Iter { =>
+		var w = match Writer.WithCapacity(CsvDialect.Default(), src.Len()) {
+			.Ok(wr) => wr
+			.Err(_) => panic "setup writer error"
+		}
+		match w.WriteRows(rows) {
+			.Ok(_) => b.Keep(w.Flush().Len())
+			.Err(_) => panic "unexpected stream write error"
+		}
+	}
+}

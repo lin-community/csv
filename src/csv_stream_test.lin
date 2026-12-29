@@ -1,0 +1,343 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestCsvDialectValidationAndPresets(t: ^testing.Test) {
+	t.Assert(CsvDialect.Default().Validate().IsOk())
+	t.Assert(CsvDialect.Rfc4180().Validate().IsOk())
+	t.Assert(CsvDialect.Tsv().Validate().IsOk())
+	t.Assert(CsvDialect.Semicolon().Validate().IsOk())
+	t.Assert(CsvDialect.Rfc4180().useCrLf)
+	t.Equal(CsvDialect.Tsv().delimiter, b'\t')
+	t.Equal(CsvDialect.Semicolon().delimiter, b';')
+
+	// Invalid configs must return InvalidConfig.
+	let badDialects = [
+		CsvDialect{ delimiter: 0 as U8 },
+		CsvDialect{ delimiter: b'\n' },
+		CsvDialect{ delimiter: b','; quote: b',' },
+		CsvDialect{ delimiter: b','; quote: 0 as U8 },
+		CsvDialect{ delimiter: b','; escape: b',' },
+		CsvDialect{ delimiter: b','; comment: b',' },
+		CsvDialect{ delimiter: b','; quote: b'\''; comment: b'\'' },
+		CsvDialect{ delimiter: b','; escape: b'\\'; comment: b'\\' },
+		CsvDialect{ maxFieldsPerRow: -1 },
+		CsvDialect{ maxFieldBytes: -1 },
+	]
+	for d in badDialects {
+		match d.Validate() {
+			.Ok(_) => t.Fail("expected InvalidConfig for invalid dialect")
+			.Err(e) => t.Assert(e.kind == .InvalidConfig)
+		}
+	}
+}
+
+@Test
+fun TestCsvDialectCustomQuoteEscapeCommentAndTrim(t: ^testing.Test) {
+	// Semicolon delimiter, single-quote quoting, backslash escape, '#' comment, CRLF output, trimFields.
+	let dialect = CsvDialect{
+		delimiter: b';'
+		quote: b'\''
+		escape: b'\\'
+		comment: b'#'
+		useCrLf: true
+		trimFields: true
+	}
+
+	let raw = "# header comment\r\n" + " id ; name ; note \r\n" + "# middle comment\r\n" +
+		" 1 ; 'Alice O\\'Brien' ; 'path\\\\bin;ok' \r\n" + " 2 ; '  preserved  ' ; plain \r\n"
+
+	let rows = match ParseDialect(raw, dialect) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ParseDialect failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(rows.Len(), 3)
+	t.Equal(rows[0][0], "id")
+	t.Equal(rows[0][1], "name")
+	t.Equal(rows[0][2], "note")
+	t.Equal(rows[1][0], "1")
+	t.Equal(rows[1][1], "Alice O'Brien")
+	t.Equal(rows[1][2], "path\\bin;ok")
+	t.Equal(rows[2][0], "2")
+	t.Equal(rows[2][1], "  preserved  ")
+	t.Equal(rows[2][2], "plain")
+
+	// Round-trip through FormatDialect and back through ParseDialect.
+	let encoded = match FormatDialect(rows, dialect) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("FormatDialect failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(encoded.Contains("\r\n"))
+	let decoded = match ParseDialect(encoded, dialect) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("round-trip ParseDialect failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(decoded.Len(), 3)
+	t.Equal(decoded[1][1], "Alice O'Brien")
+	t.Equal(decoded[1][2], "path\\bin;ok")
+	t.Equal(decoded[2][1], "  preserved  ")
+}
+
+@Test
+fun TestCsvTypedRowHelpersAndBoundaries(t: ^testing.Test) {
+	let src = "id,name,score,active,min_i64,max_i64,sci\n" +
+		"42,Alice,98.75,true,-9223372036854775808,9223372036854775807,1.5e-2\n" +
+		"-7,Bob, -0.5 ,NO,0,1,2.5E+3\n" +
+		"bad_int,Carol,not_a_float,maybe,9223372036854775808,-9223372036854775809,1e999\n"
+
+	var reader = match Reader.Default(src) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Reader.Default failed: " + e.ToString())
+			return
+		}
+	}
+	let headers = match reader.ReadHeader() {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("ReadHeader failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(headers.Len(), 7)
+	t.Assert(headers.Has("score"))
+	t.Assert(!headers.Has("missing"))
+
+	// Row 1: exact happy path + I64_MIN / I64_MAX / scientific F64.
+	let r1 = match reader.NextRow(headers) {
+		.Ok(.Some(row)) => row
+		.Ok(.None) => {
+			t.Fail("expected row 1")
+			return
+		}
+		.Err(e) => {
+			t.Fail("NextRow 1 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(
+		match r1.GetI64("id") {
+			.Ok(v) => v
+			.Err(_) => -1
+		},
+		42,
+	)
+	t.Equal(
+		match r1.GetString("name") {
+			.Ok(v) => v
+			.Err(_) => ""
+		},
+		"Alice",
+	)
+	t.Equal(r1.GetStringOr("missing", "fallback"), "fallback")
+	let score1 = match r1.GetF64("score") {
+		.Ok(v) => v
+		.Err(_) => 0.0
+	}
+	t.Assert(score1 > 98.74 && score1 < 98.76)
+	t.Assert(match r1.GetBool("active") {
+		.Ok(v) => v
+		.Err(_) => false
+	})
+	t.Equal(
+		match r1.GetI64("min_i64") {
+			.Ok(v) => v
+			.Err(_) => 0
+		},
+		-9223372036854775807 - 1,
+	)
+	t.Equal(
+		match r1.GetI64("max_i64") {
+			.Ok(v) => v
+			.Err(_) => 0
+		},
+		9223372036854775807,
+	)
+	let sci1 = match r1.GetF64("sci") {
+		.Ok(v) => v
+		.Err(_) => 0.0
+	}
+	t.Assert(sci1 > 0.0149 && sci1 < 0.0151)
+
+	// Row 2: negative values, trimmed whitespace, case-insensitive bool ("NO"), positive exponent.
+	let r2 = match reader.NextRow(headers) {
+		.Ok(.Some(row)) => row
+		.Ok(.None) => {
+			t.Fail("expected row 2")
+			return
+		}
+		.Err(e) => {
+			t.Fail("NextRow 2 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(
+		match r2.GetI64("id") {
+			.Ok(v) => v
+			.Err(_) => 0
+		},
+		-7,
+	)
+	let score2 = match r2.GetF64("score") {
+		.Ok(v) => v
+		.Err(_) => 0.0
+	}
+	t.Assert(score2 < -0.49 && score2 > -0.51)
+	t.Assert(match r2.GetBool("active") {
+		.Ok(v) => !v
+		.Err(_) => false
+	})
+	let sci2 = match r2.GetF64("sci") {
+		.Ok(v) => v
+		.Err(_) => 0.0
+	}
+	t.Assert(sci2 > 2499.9 && sci2 < 2500.1)
+
+	// Row 3: invalid int, invalid float, invalid bool, I64 overflow/underflow, F64 exponent overflow, unknown col.
+	let r3 = match reader.NextRow(headers) {
+		.Ok(.Some(row)) => row
+		.Ok(.None) => {
+			t.Fail("expected row 3")
+			return
+		}
+		.Err(e) => {
+			t.Fail("NextRow 3 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(r3.GetI64("id").IsErr())
+	t.Assert(r3.GetF64("score").IsErr())
+	t.Assert(r3.GetBool("active").IsErr())
+	t.Assert(r3.GetI64("min_i64").IsErr())
+	t.Assert(r3.GetI64("max_i64").IsErr())
+	t.Assert(r3.GetF64("sci").IsErr())
+	match r3.GetString("no_such_col") {
+		.Ok(_) => t.Fail("expected InvalidInput for unknown column")
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+}
+
+@Test
+fun TestCsvStreamingReaderNextIntoAndWriterFlush(t: ^testing.Test) {
+	// Chunked streaming Writer with Flush().
+	var w = Writer.Default()
+	match w.WriteHeader(["k", "v", "note"]) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("WriteHeader failed: " + e.ToString())
+			return
+		}
+	}
+	match w.WriteRow(["1", "alpha", "hello, world"]) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("WriteRow 1 failed: " + e.ToString())
+			return
+		}
+	}
+	let chunk1 = w.Flush()
+	t.Equal(w.Len(), 0)
+	t.Equal(w.RowCount(), 2)
+
+	match w.WriteRow(["2", "beta", #"quoted "val""#]) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("WriteRow 2 failed: " + e.ToString())
+			return
+		}
+	}
+	let chunk2 = w.Flush()
+	let combined = chunk1 + chunk2
+
+	// Low-alloc NextInto reusing a single List[String] across all rows.
+	var r = match Reader.Default(combined) {
+		.Ok(rd) => rd
+		.Err(e) => {
+			t.Fail("Reader.Default failed: " + e.ToString())
+			return
+		}
+	}
+	let scratch: List[String] = List[String].WithCapacity(4)
+	var seenRows: I64 = 0
+	var lastNote = ""
+	for true {
+		match r.NextInto(scratch) {
+			.Ok(true) => {
+				seenRows += 1
+				t.Equal(scratch.Len(), 3)
+				lastNote = scratch[2]
+			}
+			.Ok(false) => break
+			.Err(e) => {
+				t.Fail("NextInto failed: " + e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(seenRows, 3)
+	t.Equal(r.RowCount(), 3)
+	t.Equal(lastNote, #"quoted "val""#)
+}
+
+@Test
+fun TestCsvStreamingAdversarialBoundsAndLimits(t: ^testing.Test) {
+	// Dangling backslash escape at EOF must return Parse error cleanly.
+	let escDialect = CsvDialect{ escape: b'\\' }
+	match ParseDialect(#""abc\"#, escDialect) {
+		.Ok(_) => t.Fail("expected Parse error on dangling escape")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+
+	// maxFieldsPerRow enforcement.
+	let narrowDialect = CsvDialect{ maxFieldsPerRow: 2 }
+	match ParseDialect("a,b,c\n", narrowDialect) {
+		.Ok(_) => t.Fail("expected Parse error when row exceeds maxFieldsPerRow")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+
+	// maxFieldBytes enforcement (both quoted and unquoted).
+	let tinyFieldDialect = CsvDialect{ maxFieldBytes: 4 }
+	match ParseDialect("ok,12345\n", tinyFieldDialect) {
+		.Ok(_) => t.Fail("expected Parse error when unquoted field exceeds maxFieldBytes")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+	match ParseDialect(#"ok,"12345"\#n"#, tinyFieldDialect) {
+		.Ok(_) => t.Fail("expected Parse error when quoted field exceeds maxFieldBytes")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+
+	// lazyQuotes allows bare quotes in unquoted fields.
+	let lazyDialect = CsvDialect{ lazyQuotes: true }
+	let lazyRows = match ParseDialect("a,b\"c,d\n", lazyDialect) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("lazyQuotes failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(lazyRows.Len(), 1)
+	t.Equal(lazyRows[0][1], "b\"c")
+
+	// Empty input with ReadHeader returns InvalidInput.
+	var emptyReader = match Reader.Default("") {
+		.Ok(rd) => rd
+		.Err(e) => {
+			t.Fail("Reader.Default empty failed: " + e.ToString())
+			return
+		}
+	}
+	match emptyReader.ReadHeader() {
+		.Ok(_) => t.Fail("expected InvalidInput for ReadHeader on empty input")
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+}

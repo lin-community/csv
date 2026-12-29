@@ -5,11 +5,11 @@ Pure-Lin RFC 4180 CSV and TSV parser, serializer, and header-mapped record codec
 ## Features
 
 - **Full RFC 4180 state-machine parser (`Parse` / `ParseWith`)**: supports double-quoted fields, escaped `""`, embedded delimiters, multiline `\n` and `\r\n` values inside quotes, UTF-8 BOM stripping, blank-line skipping, and strict field-count consistency checks.
-- **Configurable dialects (`Options`)**: custom single-byte ASCII delimiters (`\t` TSV, `;`, `|`), `useCrLf` line endings, `trimLeadingSpace`, `allowVariableFields`, and optional `#` comment-line skipping.
+- **Configurable dialects (`CsvDialect` & `Options`)**: custom single-byte ASCII `delimiter` (`,`, `\t` TSV, `;`, `|`), custom `quote` and `escape` (doubled-quote or backslash), `comment` lines, `useCrLf` line endings, `trimLeadingSpace`, `trimFields`, `lazyQuotes`, `allowVariableFields`, and hard bounds (`maxFieldsPerRow`, `maxFieldBytes`), with presets `CsvDialect.Default()`, `CsvDialect.Rfc4180()`, `CsvDialect.Tsv()`, and `CsvDialect.Semicolon()`.
+- **Streaming `Reader` & `Writer`**: pull-based `Reader` with low-allocation `NextInto(buf)` row reuse (`0 B/op`, `0 allocs/op` on reused buffers), `Next`, `ReadHeader`, `NextRow`, `ReadAll`, and buffered `Writer` with `WriteHeader`, `WriteRow`, `WriteRows`, `WriteTypedRow`, and chunked `Flush()`.
+- **Typed header-aware `Row` helpers**: shared `HeaderIndex` + `Row` with strict overflow-safe `GetString`, `GetStringOr`, `GetI64`, `GetF64`, and `GetBool` (plus 0-based `*At` index variants).
 - **Structured errors (`CsvError` / `CsvErrorKind`)**: typed error results (`InvalidConfig`, `InvalidInput`, `Parse`) implementing `Eq` and `ToString` across all fallible APIs.
-- **Precise diagnostics**: 1-based line and column error reporting for unclosed quoted fields, stray quotes, trailing characters after closing quotes, and mismatched field counts.
 - **Header-mapped record codec (`RecordTable`)**: `ParseRecords`, `ParseRecordsWith`, `FormatRecords`, and `FormatRecordsWith` for ergonomic `Map[String, String]` row dictionaries with duplicate-header validation.
-- **Safe serializer (`Format` / `FormatWith`)**: automatically quotes and escapes fields containing delimiters, `"`, `\r`, `\n`, leading/trailing whitespace, or leading comment markers while rejecting invalid delimiters.
 
 ## Installation
 

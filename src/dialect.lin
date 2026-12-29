@@ -1,0 +1,106 @@
+//! Configurable CSV dialects (delimiter, quote, escape, comment, line endings, trimming, and bounds).
+
+/// Full dialect configuration for streaming and batch CSV parsing and serialization.
+pub struct CsvDialect {
+	pub delimiter: U8 = b','
+	pub quote: U8 = b'"'
+	pub escape: U8 = 0 as U8
+	pub comment: U8 = 0 as U8
+	pub useCrLf: Bool = false
+	pub trimLeadingSpace: Bool = false
+	pub trimFields: Bool = false
+	pub allowVariableFields: Bool = false
+	pub lazyQuotes: Bool = false
+	pub maxFieldsPerRow: I64 = 0
+	pub maxFieldBytes: I64 = 0
+}
+
+def CsvDialect {
+	/// Returns default CSV dialect (`,` delimiter, `"` quote, doubled-quote escape, LF line endings).
+	pub fun Default() -> CsvDialect {
+		CsvDialect{}
+	}
+
+	/// Returns strict RFC 4180 CSV dialect (`,` delimiter, `"` quote, doubled-quote escape, CRLF line endings).
+	pub fun Rfc4180() -> CsvDialect {
+		CsvDialect{ useCrLf: true }
+	}
+
+	/// Returns tab-separated values (TSV) dialect (`\t` delimiter, `"` quote, LF line endings).
+	pub fun Tsv() -> CsvDialect {
+		CsvDialect{ delimiter: b'\t' }
+	}
+
+	/// Returns semicolon-delimited CSV dialect (`;` delimiter, `"` quote, LF line endings).
+	pub fun Semicolon() -> CsvDialect {
+		CsvDialect{ delimiter: b';' }
+	}
+
+	/// Converts legacy `Options` into an equivalent `CsvDialect`.
+	pub fun FromOptions(opts: Options) -> CsvDialect {
+		CsvDialect{
+			delimiter: opts.delimiter
+			quote: b'"'
+			escape: 0 as U8
+			comment: opts.comment
+			useCrLf: opts.useCrLf
+			trimLeadingSpace: opts.trimLeadingSpace
+			trimFields: false
+			allowVariableFields: opts.allowVariableFields
+			lazyQuotes: false
+		}
+	}
+
+	/// Validates that all delimiter, quote, escape, comment, and limit settings are sound.
+	pub fun Validate(self) -> Unit ! CsvError {
+		let d = self.delimiter
+		if d == 0 as U8 || d == b'\r' || d == b'\n' || d >= ASCII_LIMIT {
+			return .Err(CsvError.New(.InvalidConfig, "csv: invalid dialect delimiter (must be single-byte non-CR/LF ASCII)"))
+		}
+		let q = self.quote
+		if q == 0 as U8 || q == b'\r' || q == b'\n' || q >= ASCII_LIMIT {
+			return .Err(CsvError.New(.InvalidConfig, "csv: invalid dialect quote character"))
+		}
+		if q == d {
+			return .Err(CsvError.New(.InvalidConfig, "csv: quote character cannot match delimiter"))
+		}
+		let e = self.escape
+		if e != 0 as U8 {
+			if e == b'\r' || e == b'\n' || e >= ASCII_LIMIT {
+				return .Err(CsvError.New(.InvalidConfig, "csv: invalid dialect escape character"))
+			}
+			if e == d {
+				return .Err(CsvError.New(.InvalidConfig, "csv: escape character cannot match delimiter"))
+			}
+		}
+		let c = self.comment
+		if c != 0 as U8 {
+			if c == b'\r' || c == b'\n' || c >= ASCII_LIMIT {
+				return .Err(CsvError.New(.InvalidConfig, "csv: invalid dialect comment character"))
+			}
+			if c == d || c == q || (e != 0 as U8 && c == e) {
+				return .Err(CsvError.New(.InvalidConfig, "csv: comment character cannot match delimiter, quote, or escape"))
+			}
+		}
+		if self.maxFieldsPerRow < 0 {
+			return .Err(CsvError.New(.InvalidConfig, "csv: maxFieldsPerRow cannot be negative"))
+		}
+		if self.maxFieldBytes < 0 {
+			return .Err(CsvError.New(.InvalidConfig, "csv: maxFieldBytes cannot be negative"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Parses CSV text into rows of string fields using `dialect`.
+pub fun ParseDialect(input: String, dialect: CsvDialect) -> List[List[String]] ! CsvError {
+	var reader = try Reader.New(input, dialect)
+	reader.ReadAll()
+}
+
+/// Serializes rows of string fields into CSV text using `dialect`.
+pub fun FormatDialect(rows: List[List[String]], dialect: CsvDialect) -> String ! CsvError {
+	var writer = try Writer.New(dialect)
+	try writer.WriteRows(rows)
+	.Ok(writer.Flush())
+}
