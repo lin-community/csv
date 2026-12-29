@@ -1,6 +1,8 @@
 # csv
 
-Pure-Lin RFC 4180 CSV and TSV parser, serializer, and header-mapped record codec for the [Lin](https://github.com/linlang-dev/lin) programming language.
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin RFC 4180 CSV and TSV parser, serializer, and header-mapped record codec for the [Lin](https://github.com/linlang-dev/lin) programming language (`>=0.22.0`).
 
 ## Features
 
@@ -15,7 +17,7 @@ Pure-Lin RFC 4180 CSV and TSV parser, serializer, and header-mapped record codec
 
 ```toml
 [dependencies]
-"lin-community/csv" = "0.2.0"
+"lin-community/csv" = "0.2.1"
 ```
 
 ```bash

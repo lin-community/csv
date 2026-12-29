@@ -1,6 +1,8 @@
 # csv
 
-面向 [Lin](https://github.com/linlang-dev/lin) 编程语言的纯 Lin RFC 4180 CSV 与 TSV 解析器、序列化器及表头映射记录编解码器。
+[English](README.md) | 简体中文
+
+面向 [Lin](https://github.com/linlang-dev/lin) 编程语言（`>=0.22.0`）的纯 Lin RFC 4180 CSV 与 TSV 解析器、序列化器及表头映射记录编解码器。
 
 ## 功能特性
 
@@ -13,10 +15,14 @@
 
 ## 安装
 
-使用 Lin 包管理器添加依赖并拉取：
+在 `lin.toml` 中添加依赖：
+
+```toml
+[dependencies]
+"lin-community/csv" = "0.2.1"
+```
 
 ```bash
-lin add lin-community/csv
 lin fetch
 ```
 
