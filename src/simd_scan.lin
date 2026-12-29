@@ -1,0 +1,459 @@
+//! SIMD (`core.simd.U8x16`) + `@NoGC` pinned raw-pointer scanners and single-pass optimistic CSV writers.
+
+import core.bits
+import core.mem
+import core.simd
+
+/// Scans forward in `ip[pos..limit)` for the first byte matching `delim`, `\n`, `\r`, or (if `checkQuote`) `quote`.
+/// Uses 16-byte `core.simd.U8x16` equality bitmasks + `TrailingZeros32` with a scalar tail.
+// SAFETY: caller pins `ip` with at least `limit` readable bytes and `0 <= pos <= limit`.
+@NoGC
+unsafe fun ScanUnquotedPtr(ip: *U8, pos: I64, limit: I64, delim: U8, quote: U8, checkQuote: Bool) -> I64 {
+	var p = pos
+	// SAFETY: caller guarantees `ip[0..limit)` is readable; SIMD loads guard `p + 16 <= limit`.
+	unsafe {
+		if limit - p >= 16 {
+			let vDelim = simd.U8x16.Splat(delim)
+			let vLf = simd.U8x16.Splat(b'\n')
+			let vCr = simd.U8x16.Splat(b'\r')
+			if checkQuote {
+				let vQuote = simd.U8x16.Splat(quote)
+				for p + 16 <= limit {
+					let v = simd.U8x16.Load(ip + p)
+					let m = v.EqMask(vDelim) | v.EqMask(vLf) | v.EqMask(vCr) | v.EqMask(vQuote)
+					if m != 0u32 {
+						return p + bits.TrailingZeros32(m)
+					}
+					p += 16
+				}
+			} else {
+				for p + 16 <= limit {
+					let v = simd.U8x16.Load(ip + p)
+					let m = v.EqMask(vDelim) | v.EqMask(vLf) | v.EqMask(vCr)
+					if m != 0u32 {
+						return p + bits.TrailingZeros32(m)
+					}
+					p += 16
+				}
+			}
+		}
+		if checkQuote {
+			for p < limit {
+				let b = *(ip + p)
+				if b == delim || b == b'\n' || b == b'\r' || b == quote {
+					return p
+				}
+				p += 1
+			}
+		} else {
+			for p < limit {
+				let b = *(ip + p)
+				if b == delim || b == b'\n' || b == b'\r' {
+					return p
+				}
+				p += 1
+			}
+		}
+	}
+	limit
+}
+
+/// Scans forward in `ip[pos..limit)` inside a quoted field for `quote`, `\n`, `\r`, or (if `useCustomEsc`) `esc`.
+// SAFETY: caller pins `ip` with at least `limit` readable bytes and `0 <= pos <= limit`.
+@NoGC
+unsafe fun ScanQuotedPtr(ip: *U8, pos: I64, limit: I64, quote: U8, esc: U8, useCustomEsc: Bool) -> I64 {
+	var p = pos
+	// SAFETY: caller guarantees `ip[0..limit)` is readable; SIMD loads guard `p + 16 <= limit`.
+	unsafe {
+		if limit - p >= 16 {
+			let vQuote = simd.U8x16.Splat(quote)
+			let vLf = simd.U8x16.Splat(b'\n')
+			let vCr = simd.U8x16.Splat(b'\r')
+			if useCustomEsc {
+				let vEsc = simd.U8x16.Splat(esc)
+				for p + 16 <= limit {
+					let v = simd.U8x16.Load(ip + p)
+					let m = v.EqMask(vQuote) | v.EqMask(vLf) | v.EqMask(vCr) | v.EqMask(vEsc)
+					if m != 0u32 {
+						return p + bits.TrailingZeros32(m)
+					}
+					p += 16
+				}
+			} else {
+				for p + 16 <= limit {
+					let v = simd.U8x16.Load(ip + p)
+					let m = v.EqMask(vQuote) | v.EqMask(vLf) | v.EqMask(vCr)
+					if m != 0u32 {
+						return p + bits.TrailingZeros32(m)
+					}
+					p += 16
+				}
+			}
+		}
+		if useCustomEsc {
+			for p < limit {
+				let b = *(ip + p)
+				if b == quote || b == b'\n' || b == b'\r' || b == esc {
+					return p
+				}
+				p += 1
+			}
+		} else {
+			for p < limit {
+				let b = *(ip + p)
+				if b == quote || b == b'\n' || b == b'\r' {
+					return p
+				}
+				p += 1
+			}
+		}
+	}
+	limit
+}
+
+/// Scans forward in `ip[pos..limit)` for `\n` or `\r` (used for fast comment-line skipping).
+// SAFETY: caller pins `ip` with at least `limit` readable bytes and `0 <= pos <= limit`.
+@NoGC
+unsafe fun ScanLineEndPtr(ip: *U8, pos: I64, limit: I64) -> I64 {
+	var p = pos
+	// SAFETY: caller guarantees `ip[0..limit)` is readable; SIMD loads guard `p + 16 <= limit`.
+	unsafe {
+		if limit - p >= 16 {
+			let vLf = simd.U8x16.Splat(b'\n')
+			let vCr = simd.U8x16.Splat(b'\r')
+			for p + 16 <= limit {
+				let v = simd.U8x16.Load(ip + p)
+				let mask = v.EqMask(vLf) | v.EqMask(vCr)
+				if mask != 0u32 {
+					return p + bits.TrailingZeros32(mask)
+				}
+				p += 16
+			}
+		}
+		for p < limit {
+			let b = *(ip + p)
+			if b == b'\n' || b == b'\r' {
+				return p
+			}
+			p += 1
+		}
+	}
+	limit
+}
+
+/// Scans `fp[0..flen)` using SIMD `U8x16` to determine whether quoting is required.
+// SAFETY: caller pins `fp` with `flen` readable bytes.
+@NoGC
+unsafe fun FieldBytesNeedQuotesPtr(
+	fp: *U8,
+	flen: I64,
+	colCount: I64,
+	rowIdx: I64,
+	colIdx: I64,
+	delim: U8,
+	quote: U8,
+	esc: U8,
+	comment: U8,
+) -> Bool {
+	if flen == 0 {
+		return colCount == 1
+	}
+	// SAFETY: `flen > 0` guarantees `fp[0]` and `fp[flen - 1]` are valid; loop guards `i + 16 <= flen` and `i < flen`.
+	unsafe {
+		let first = *fp
+		let last = *(fp + flen - 1)
+		if first == b' ' || first == b'\t' || last == b' ' || last == b'\t' {
+			return true
+		}
+		if colIdx == 0 && comment != 0 as U8 && first == comment {
+			return true
+		}
+		if rowIdx == 0 && colIdx == 0 && flen >= UTF8_BOM_LEN && first == UTF8_BOM_0 &&
+				*(fp + 1) == UTF8_BOM_1 && *(fp + 2) == UTF8_BOM_2 {
+			return true
+		}
+		let hasCustomEsc = esc != 0 as U8 && esc != quote
+		var i: I64 = 0
+		if flen >= 16 {
+			let vDelim = simd.U8x16.Splat(delim)
+			let vQuote = simd.U8x16.Splat(quote)
+			let vCr = simd.U8x16.Splat(b'\r')
+			let vLf = simd.U8x16.Splat(b'\n')
+			if hasCustomEsc {
+				let vEsc = simd.U8x16.Splat(esc)
+				for i + 16 <= flen {
+					let v = simd.U8x16.Load(fp + i)
+					if (v.EqMask(vDelim) | v.EqMask(vQuote) | v.EqMask(vCr) | v.EqMask(vLf) | v.EqMask(vEsc)) != 0u32 {
+						return true
+					}
+					i += 16
+				}
+			} else {
+				for i + 16 <= flen {
+					let v = simd.U8x16.Load(fp + i)
+					if (v.EqMask(vDelim) | v.EqMask(vQuote) | v.EqMask(vCr) | v.EqMask(vLf)) != 0u32 {
+						return true
+					}
+					i += 16
+				}
+			}
+		}
+		if hasCustomEsc {
+			for i < flen {
+				let b = *(fp + i)
+				if b == delim || b == quote || b == b'\r' || b == b'\n' || b == esc {
+					return true
+				}
+				i += 1
+			}
+		} else {
+			for i < flen {
+				let b = *(fp + i)
+				if b == delim || b == quote || b == b'\r' || b == b'\n' {
+					return true
+				}
+				i += 1
+			}
+		}
+	}
+	false
+}
+
+/// Scans `fp[pos..flen)` for the next `quote` (or `esc` if `useCustomEsc`) using SIMD `U8x16`.
+// SAFETY: caller pins `fp` with `flen` readable bytes and `0 <= pos <= flen`.
+@NoGC
+unsafe fun ScanQuoteEscPtr(fp: *U8, pos: I64, flen: I64, quote: U8, esc: U8, useCustomEsc: Bool) -> I64 {
+	var p = pos
+	// SAFETY: caller guarantees `fp[0..flen)` is readable; SIMD loads guard `p + 16 <= flen`.
+	unsafe {
+		if flen - p >= 16 {
+			let vQuote = simd.U8x16.Splat(quote)
+			if useCustomEsc {
+				let vEsc = simd.U8x16.Splat(esc)
+				for p + 16 <= flen {
+					let v = simd.U8x16.Load(fp + p)
+					let mask = v.EqMask(vQuote) | v.EqMask(vEsc)
+					if mask != 0u32 {
+						return p + bits.TrailingZeros32(mask)
+					}
+					p += 16
+				}
+			} else {
+				for p + 16 <= flen {
+					let v = simd.U8x16.Load(fp + p)
+					let mask = v.EqMask(vQuote)
+					if mask != 0u32 {
+						return p + bits.TrailingZeros32(mask)
+					}
+					p += 16
+				}
+			}
+		}
+		if useCustomEsc {
+			for p < flen {
+				let b = *(fp + p)
+				if b == quote || b == esc {
+					return p
+				}
+				p += 1
+			}
+		} else {
+			for p < flen {
+				if *(fp + p) == quote {
+					return p
+				}
+				p += 1
+			}
+		}
+	}
+	flen
+}
+
+/// Single-pass optimistic SIMD writer for a formatted CSV field into `outPtr + startW`.
+/// Copies unquoted fields directly while checking for special bytes in one pass; rewinds and quotes only when needed.
+// SAFETY: caller pins `fp[0..flen)` and `outPtr` with at least `startW + flen * 2 + 2` writable bytes.
+@NoGC
+unsafe fun WriteFormattedFieldPtr(
+	outPtr: *U8,
+	startW: I64,
+	fp: *U8,
+	flen: I64,
+	colCount: I64,
+	rowIdx: I64,
+	colIdx: I64,
+	delim: U8,
+	quote: U8,
+	esc: U8,
+	comment: U8,
+) -> I64 {
+	// SAFETY: caller guarantees `fp[0..flen)` is readable and `outPtr[startW .. startW + flen * 2 + 2)` is writable.
+	unsafe {
+		if flen == 0 {
+			if colCount == 1 {
+				*(outPtr + startW) = quote
+				*(outPtr + startW + 1) = quote
+				return startW + 2
+			}
+			return startW
+		}
+		let first = *fp
+		let last = *(fp + flen - 1)
+		var mustQuote = first == b' ' || first == b'\t' || last == b' ' || last == b'\t'
+		if !mustQuote && colIdx == 0 && comment != 0 as U8 && first == comment {
+			mustQuote = true
+		}
+		if !mustQuote && rowIdx == 0 && colIdx == 0 && flen >= UTF8_BOM_LEN &&
+				first == UTF8_BOM_0 && *(fp + 1) == UTF8_BOM_1 && *(fp + 2) == UTF8_BOM_2 {
+			mustQuote = true
+		}
+		let useCustomEsc = esc != 0 as U8 && esc != quote
+		if !mustQuote {
+			var i: I64 = 0
+			if flen >= 16 {
+				let vDelim = simd.U8x16.Splat(delim)
+				let vQuote = simd.U8x16.Splat(quote)
+				let vCr = simd.U8x16.Splat(b'\r')
+				let vLf = simd.U8x16.Splat(b'\n')
+				if useCustomEsc {
+					let vEsc = simd.U8x16.Splat(esc)
+					for i + 16 <= flen {
+						let v = simd.U8x16.Load(fp + i)
+						if (v.EqMask(vDelim) | v.EqMask(vQuote) | v.EqMask(vCr) | v.EqMask(vLf) | v.EqMask(vEsc)) != 0u32 {
+							mustQuote = true
+							break
+						}
+						v.Store(outPtr + startW + i)
+						i += 16
+					}
+				} else {
+					for i + 16 <= flen {
+						let v = simd.U8x16.Load(fp + i)
+						if (v.EqMask(vDelim) | v.EqMask(vQuote) | v.EqMask(vCr) | v.EqMask(vLf)) != 0u32 {
+							mustQuote = true
+							break
+						}
+						v.Store(outPtr + startW + i)
+						i += 16
+					}
+				}
+			}
+			if !mustQuote {
+				if useCustomEsc {
+					for i < flen {
+						let b = *(fp + i)
+						if b == delim || b == quote || b == b'\r' || b == b'\n' || b == esc {
+							mustQuote = true
+							break
+						}
+						*(outPtr + startW + i) = b
+						i += 1
+					}
+				} else {
+					for i < flen {
+						let b = *(fp + i)
+						if b == delim || b == quote || b == b'\r' || b == b'\n' {
+							mustQuote = true
+							break
+						}
+						*(outPtr + startW + i) = b
+						i += 1
+					}
+				}
+			}
+			if !mustQuote {
+				return startW + flen
+			}
+		}
+		var w = startW
+		let escByte = if useCustomEsc { esc } else { quote }
+		*(outPtr + w) = quote
+		w += 1
+		var segStart: I64 = 0
+		for segStart < flen {
+			let hit = ScanQuoteEscPtr(fp, segStart, flen, quote, esc, useCustomEsc)
+			let segLen = hit - segStart
+			if segLen > 0 {
+				mem.Copy(outPtr + w, fp + segStart, segLen)
+				w += segLen
+			}
+			if hit < flen {
+				*(outPtr + w) = escByte
+				*(outPtr + w + 1) = *(fp + hit)
+				w += 2
+				segStart = hit + 1
+			} else {
+				break
+			}
+		}
+		*(outPtr + w) = quote
+		w += 1
+		w
+	}
+}
+
+/// Computes the effective scan ceiling `<= n` given current field/record byte limits.
+@NoGC
+fun ComputeScanLimit(
+	pos: I64,
+	n: I64,
+	curFieldBytes: I64,
+	recordBytes: I64,
+	maxFieldBytes: I64,
+	maxRecordBytes: I64,
+) -> I64 {
+	var limit = n
+	if maxFieldBytes > 0 {
+		let rem = maxFieldBytes - curFieldBytes
+		let cap = if rem >= 0 { pos + rem + 1 } else { pos }
+		if cap < limit {
+			limit = cap
+		}
+	}
+	if maxRecordBytes > 0 {
+		let rem = maxRecordBytes - recordBytes - curFieldBytes
+		let cap = if rem >= 0 { pos + rem + 1 } else { pos }
+		if cap < limit {
+			limit = cap
+		}
+	}
+	limit
+}
+
+/// Appends one formatted field (from `Slice[U8]`) to `buf` using single-pass SIMD check + copy.
+fun AppendFormattedSliceFast(
+	buf: List[U8],
+	field: Slice[U8],
+	colCount: I64,
+	rowIdx: I64,
+	colIdx: I64,
+	delim: U8,
+	quote: U8,
+	esc: U8,
+	comment: U8,
+) {
+	let flen = field.Len()
+	let need = flen * 2 + 2
+	let base = buf.Len()
+	if buf.Cap() - base < need {
+		buf.Reserve(need)
+	}
+	var newLen = base
+	fixed (buf, field) {
+		// SAFETY: `buf` has at least `need == flen * 2 + 2` spare capacity after `base`; `field` has `flen` bytes.
+		newLen = unsafe WriteFormattedFieldPtr(
+			buf.AsPtr(),
+			base,
+			field.AsPtr(),
+			flen,
+			colCount,
+			rowIdx,
+			colIdx,
+			delim,
+			quote,
+			esc,
+			comment,
+		)
+	}
+	// SAFETY: `newLen <= base + need <= buf.Cap()` and all bytes in `base..newLen` were initialized.
+	unsafe buf.SetLen(newLen)
+}

@@ -595,3 +595,165 @@ fun TestConcurrentCsvRaceStress(t: ^testing.Test) {
 	}
 	t.Assert(allOk, "8 concurrent csv workers passed race stress")
 }
+
+@Test
+fun TestByteReaderReadRowIntoAndSimdBoundaries(t: ^testing.Test) {
+	// UTF-8 BOM + embedded CRLF + doubled quotes + long fields crossing 16-byte SIMD boundaries.
+	let bom = "﻿"
+	let input = bom + "id,note,longfield\r\n1,\"hello \"\"world\"\"\r\nline two\",abcdefghijklmnopqrstuvwxyz0123456789\r\n2,\"plain, comma\",\"escaped \"\"a\"\" and \"\"b\"\"\"\r\n"
+
+	// 1. ByteReader zero-alloc Slice[U8] streaming + Reader.ReadRowInto parity.
+	var br = match ByteReader.Default(input.Bytes()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var sr = match Reader.Default(input) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let bRow: List[Slice[U8]] = []
+	let sRow: List[String] = []
+	var rows: I64 = 0
+	for true {
+		let okB = match br.ReadRowInto(bRow) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		let okS = match sr.ReadRowInto(sRow) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(okB, okS)
+		if !okB {
+			break
+		}
+		t.Equal(bRow.Len(), sRow.Len())
+		var c: I64 = 0
+		for c < bRow.Len() {
+			t.Equal(String.FromBytes(bRow[c]), sRow[c])
+			c += 1
+		}
+		rows += 1
+	}
+	t.Equal(rows, 3)
+	t.Equal(br.RowCount(), 3)
+	t.Assert(br.Line() >= 4)
+
+	// 2. Arena reallocation safety in ByteReader when multiple escaped fields exceed initial 1024-byte arena.
+	let bigEsc = StringBuilder.WithCapacity(4096)
+	bigEsc.Append("\"")
+	var k: I64 = 0
+	for k < 700 {
+		bigEsc.Append(#"a"""#)
+		k += 1
+	}
+	bigEsc.Append(#"",""#)
+	k = 0
+	for k < 700 {
+		bigEsc.Append(#"b"""#)
+		k += 1
+	}
+	bigEsc.Append("\",plain_tail\n")
+	let bigCsv = bigEsc.Build()
+	var brBig = match ByteReader.Default(bigCsv.Bytes()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(match brBig.ReadRowInto(bRow) {
+		.Ok(v) => v
+		.Err(_) => false
+	})
+	t.Equal(bRow.Len(), 3)
+	t.Equal(bRow[0].Len(), 1400)
+	t.Equal(bRow[1].Len(), 1400)
+	t.Equal(String.FromBytes(bRow[2]), "plain_tail")
+	t.Equal(bRow[0][0], b'a')
+	t.Equal(bRow[0][1], b'"')
+	t.Equal(bRow[1][0], b'b')
+	t.Equal(bRow[1][1], b'"')
+
+	// 3. Malformed quotes placed at every SIMD boundary offset 0..34.
+	var off: I64 = 0
+	for off <= 34 {
+		let sb = StringBuilder.WithCapacity(64)
+		var j: I64 = 0
+		for j < off {
+			sb.AppendByte(b'x')
+			j += 1
+		}
+		sb.Append("\"bad,field\n")
+		let bad = sb.Build()
+		t.Assert(Parse(bad).Ok() == .None)
+		var brBad = match ByteReader.Default(bad.Bytes()) {
+			.Ok(r) => r
+			.Err(_) => return
+		}
+		t.Assert(brBad.ReadRowInto(bRow).Ok() == .None)
+		off += 1
+	}
+
+	// 4. Writer.WriteRowBytes + Writer.Bytes + Writer.FlushInto + FormatInto roundtrip.
+	var wr = Writer.Default()
+	let f0: List[Slice[U8]] = ["id".Bytes(), "msg".Bytes()]
+	let f1: List[Slice[U8]] = ["1".Bytes(), "hi, \"world\"\r\nok".Bytes()]
+	t.Assert(wr.WriteRowBytes(f0.AsSlice()).Ok() != .None)
+	t.Assert(wr.WriteRowBytes(f1.AsSlice()).Ok() != .None)
+	let snap = String.FromBytes(wr.Bytes())
+	var flushDst: List[U8] = [b'#']
+	let flushed = wr.FlushInto(var flushDst)
+	t.Equal(flushed, snap.Len())
+	t.Equal(wr.Len(), 0)
+	t.Equal(String.FromBytes(flushDst), "#" + snap)
+
+	let parsedBack = match Parse(snap) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(parsedBack.Len(), 2)
+	t.Equal(parsedBack[1][1], "hi, \"world\"\r\nok")
+
+	var fmtDst: List[U8] = []
+	let fmtN = match FormatInto(parsedBack, Options.Default(), var fmtDst) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(fmtN, snap.Len())
+	t.Equal(String.FromBytes(fmtDst), snap)
+
+	// 5. Oversized row DoS guard in ByteReader across SIMD boundaries.
+	let dosRow = "0123456789abcdef0123456789abcdef,second\n"
+	var brDos = match ByteReader.New(dosRow.Bytes(), CsvDialect{ maxFieldBytes: 31 }) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	match brDos.ReadRowInto(bRow) {
+		.Ok(_) => t.Fail("expected maxFieldBytes error in ByteReader")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+	var brDosOk = match ByteReader.New(dosRow.Bytes(), CsvDialect{ maxFieldBytes: 32; maxRecordBytes: 38 }) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	t.Assert(brDosOk.ReadRowInto(bRow).Ok() != .None)
+}

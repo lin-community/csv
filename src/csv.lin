@@ -28,7 +28,6 @@ def Options {
 	}
 
 	/// Returns TSV options (`\t` tab delimiter).
-
 	pub fun Tsv() -> Options {
 		Options{ delimiter: b'\t' }
 	}
@@ -47,13 +46,11 @@ def RecordTable {
 	}
 
 	/// Returns the value at `rowIdx` for column `header`, or `""` if out of range or absent.
-
 	pub fun Get(self, rowIdx: I64, header: String) -> String {
 		self.GetOr(rowIdx, header, "")
 	}
 
 	/// Returns the value at `rowIdx` for column `header`, or `fallback` if out of range or absent.
-
 	pub fun GetOr(self, rowIdx: I64, header: String, fallback: String) -> String {
 		if rowIdx < 0 || rowIdx >= self.rows.Len() {
 			return fallback
@@ -62,13 +59,11 @@ def RecordTable {
 	}
 
 	/// Serializes `self` into RFC 4180 CSV text using default options.
-
 	pub fun Format(self) -> String ! CsvError {
 		FormatRecords(self.headers, self.rows)
 	}
 
 	/// Serializes `self` into CSV/TSV text using `opts`.
-
 	pub fun FormatWith(self, opts: Options) -> String ! CsvError {
 		FormatRecordsWith(self.headers, self.rows, opts)
 	}
@@ -115,6 +110,11 @@ fun HasUtf8Bom(s: String) -> Bool {
 	s.Len() >= UTF8_BOM_LEN && s.ByteAt(0) == UTF8_BOM_0 && s.ByteAt(1) == UTF8_BOM_1 && s.ByteAt(2) == UTF8_BOM_2
 }
 
+@NoGC
+fun HasUtf8BomSlice(b: Slice[U8]) -> Bool {
+	b.Len() >= UTF8_BOM_LEN && b[0] == UTF8_BOM_0 && b[1] == UTF8_BOM_1 && b[2] == UTF8_BOM_2
+}
+
 fun ValidateUniqueHeaders(headers: List[String]) -> Bool ! CsvError {
 	let seen: Map[String, Bool] = [:]
 	for h in headers {
@@ -153,6 +153,7 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 	let maxFields = opts.maxFieldsPerRow
 	let maxFieldBytes = opts.maxFieldBytes
 	let maxRecordBytes = opts.maxRecordBytes
+	let hasLimits = maxFieldBytes > 0 || maxRecordBytes > 0
 	var escapeBuf: List[U8] = []
 	var escapeInited = false
 
@@ -182,6 +183,12 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 					pos += 1
 					col += 1
 					for pos < n {
+						let hit = ScanLineEndPtr(ip, pos, n)
+						col += hit - pos
+						pos = hit
+						if pos >= n {
+							break
+						}
 						let cb = *(ip + pos)
 						if cb == b'\n' {
 							pos += 1
@@ -239,6 +246,35 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 						var closeEnd = pos
 
 						for pos < n {
+							let scanLim = if hasLimits {
+								let curBase = if hasEscaped {
+									escapeBuf.Len() + (pos - segStart)
+								} else {
+									pos - contentStart
+								}
+								ComputeScanLimit(pos, n, curBase, recordBytes, maxFieldBytes, maxRecordBytes)
+							} else {
+								n
+							}
+							let hit = ScanQuotedPtr(ip, pos, scanLim, b'"', 0 as U8, false)
+							col += hit - pos
+							pos = hit
+							if hasLimits {
+								let curLen = if hasEscaped {
+									escapeBuf.Len() + (pos - segStart)
+								} else {
+									pos - contentStart
+								}
+								if maxFieldBytes > 0 && curLen > maxFieldBytes {
+									return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+								}
+								if maxRecordBytes > 0 && recordBytes + curLen > maxRecordBytes {
+									return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+								}
+							}
+							if pos >= n {
+								break
+							}
 							let qb = *(ip + pos)
 							if qb == b'"' {
 								let quotePos = pos
@@ -277,26 +313,39 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 								pos += 2
 								line += 1
 								col = 1
+								if hasLimits {
+									let curLen = if hasEscaped {
+										escapeBuf.Len() + (pos - segStart)
+									} else {
+										pos - contentStart
+									}
+									if maxFieldBytes > 0 && curLen > maxFieldBytes {
+										return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+									}
+									if maxRecordBytes > 0 && recordBytes + curLen > maxRecordBytes {
+										return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+									}
+								}
 							} else if qb == b'\n' {
 								pos += 1
 								line += 1
 								col = 1
+								if hasLimits {
+									let curLen = if hasEscaped {
+										escapeBuf.Len() + (pos - segStart)
+									} else {
+										pos - contentStart
+									}
+									if maxFieldBytes > 0 && curLen > maxFieldBytes {
+										return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+									}
+									if maxRecordBytes > 0 && recordBytes + curLen > maxRecordBytes {
+										return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+									}
+								}
 							} else {
 								pos += 1
 								col += 1
-							}
-							if maxFieldBytes > 0 || maxRecordBytes > 0 {
-								let curLen = if hasEscaped {
-									escapeBuf.Len() + (pos - segStart)
-								} else {
-									pos - contentStart
-								}
-								if maxFieldBytes > 0 && curLen > maxFieldBytes {
-									return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
-								}
-								if maxRecordBytes > 0 && recordBytes + curLen > maxRecordBytes {
-									return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
-								}
 							}
 						}
 
@@ -356,21 +405,14 @@ pub fun ParseWith(input: String, opts: Options) -> List[List[String]] ! CsvError
 						}
 					} else {
 						let start = pos
-						for pos < n {
-							let ub = *(ip + pos)
-							if ub == delim || ub == b'\n' || ub == b'\r' || ub == b'"' {
-								break
-							}
-							pos += 1
-							if maxFieldBytes > 0 && pos - start > maxFieldBytes {
-								return .Err(CsvError.New(.Parse, "csv: field exceeds maxFieldBytes"))
-							}
-							if maxRecordBytes > 0 && recordBytes + (pos - start) > maxRecordBytes {
-								return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
-							}
+						let scanLim = if hasLimits {
+							ComputeScanLimit(start, n, 0, recordBytes, maxFieldBytes, maxRecordBytes)
+						} else {
+							n
 						}
-						col += pos - start
+						pos = ScanUnquotedPtr(ip, start, scanLim, delim, b'"', true)
 						let flen = pos - start
+						col += flen
 						if maxFieldBytes > 0 && flen > maxFieldBytes {
 							return .Err(CsvError.New(.Parse, "csv: field exceeds maxFieldBytes"))
 						}
@@ -438,32 +480,9 @@ fun FieldNeedsQuotes(field: String, colCount: I64, rowIdx: I64, colIdx: I64, del
 		return colCount == 1
 	}
 	fixed (field) {
-		// SAFETY: field is pinned via fixed; flen > 0 guarantees index 0 and flen - 1 are valid.
-		unsafe {
-			let fp = field.AsPtr()
-			let first = *fp
-			let last = *(fp + flen - 1)
-			if first == b' ' || first == b'\t' || last == b' ' || last == b'\t' {
-				return true
-			}
-			if colIdx == 0 && comment != 0 as U8 && first == comment {
-				return true
-			}
-			if rowIdx == 0 && colIdx == 0 && flen >= UTF8_BOM_LEN && *fp == UTF8_BOM_0 &&
-					*(fp + 1) == UTF8_BOM_1 && *(fp + 2) == UTF8_BOM_2 {
-				return true
-			}
-			var i = 0
-			for i < flen {
-				let b = *(fp + i)
-				if b == delim || b == b'"' || b == b'\r' || b == b'\n' {
-					return true
-				}
-				i += 1
-			}
-		}
+		// SAFETY: `field` is pinned via `fixed` and has `flen` readable bytes.
+		unsafe FieldBytesNeedQuotesPtr(field.AsPtr(), flen, colCount, rowIdx, colIdx, delim, b'"', 0 as U8, comment)
 	}
-	false
 }
 
 fun AppendFormattedField(
@@ -475,30 +494,7 @@ fun AppendFormattedField(
 	delim: U8,
 	comment: U8,
 ) {
-	if FieldNeedsQuotes(field, colCount, rowIdx, colIdx, delim, comment) {
-		buf.Push(b'"')
-		let flen = field.Len()
-		let bytes = field.Bytes()
-		var segStart = 0
-		var fi = 0
-		for fi < flen {
-			if field.ByteAt(fi) == b'"' {
-				if fi > segStart {
-					buf.AppendSlice(bytes[segStart..fi])
-				}
-				buf.Push(b'"')
-				buf.Push(b'"')
-				segStart = fi + 1
-			}
-			fi += 1
-		}
-		if flen > segStart {
-			buf.AppendSlice(bytes[segStart..flen])
-		}
-		buf.Push(b'"')
-	} else {
-		buf.AppendSlice(field.Bytes())
-	}
+	AppendFormattedSliceFast(buf, field.Bytes(), colCount, rowIdx, colIdx, delim, b'"', 0 as U8, comment)
 }
 
 @NoGC
@@ -508,12 +504,21 @@ fun FormattedFieldLen(field: String, colCount: I64, rowIdx: I64, colIdx: I64, de
 		return flen
 	}
 	var outLen = flen + 2
-	var i = 0
-	for i < flen {
-		if field.ByteAt(i) == b'"' {
-			outLen += 1
+	fixed (field) {
+		// SAFETY: `field` is pinned with `flen` readable bytes.
+		unsafe {
+			let fp = field.AsPtr()
+			var p: I64 = 0
+			for p < flen {
+				let hit = ScanQuoteEscPtr(fp, p, flen, b'"', 0 as U8, false)
+				if hit < flen {
+					outLen += 1
+					p = hit + 1
+				} else {
+					break
+				}
+			}
 		}
-		i += 1
 	}
 	outLen
 }
@@ -532,12 +537,12 @@ pub fun Format(rows: List[List[String]]) -> String ! CsvError {
 	FormatWith(rows, Options{})
 }
 
-/// Serializes rows of string fields into CSV or TSV text according to `opts`.
-pub fun FormatWith(rows: List[List[String]], opts: Options) -> String ! CsvError {
+/// Serializes rows of string fields into caller-owned `dst` according to `opts`, returning bytes appended.
+pub fun FormatInto(rows: List[List[String]], opts: Options, var dst: List[U8]) -> I64 ! CsvError {
 	_ = try ValidateOptions(opts)
 	let rowCount = rows.Len()
 	if rowCount == 0 {
-		return .Ok("")
+		return .Ok(0)
 	}
 	var expectedCols: I64 = -1
 	var totalBytes: I64 = 0
@@ -566,26 +571,58 @@ pub fun FormatWith(rows: List[List[String]], opts: Options) -> String ! CsvError
 		}
 		r += 1
 	}
-	let capacity = totalBytes + totalFields * 3 + rowCount * 2 + 16
-	let out = List[U8].WithCapacity(capacity)
+	let startLen = dst.Len()
+	// Reserve worst-case upper bound once so the entire document writes in ONE `fixed (dst)` block!
+	let worstNeed = totalBytes * 2 + totalFields * 3 + rowCount * 2 + 16
+	if dst.Cap() - startLen < worstNeed {
+		dst.Reserve(worstNeed)
+	}
 	let delim = opts.delimiter
 	let comment = opts.comment
 	let useCrLf = opts.useCrLf
-	r = 0
-	for r < rowCount {
-		let row = rows[r]
-		let cols = row.Len()
-		var c = 0
-		for c < cols {
-			if c > 0 {
-				out.Push(delim)
+	var w = startLen
+	fixed (dst) {
+		// SAFETY: `dst` has at least `worstNeed` spare bytes after `startLen`, exceeding max formatted output.
+		unsafe {
+			let outPtr = dst.AsPtr()
+			r = 0
+			for r < rowCount {
+				let row = rows[r]
+				let cols = row.Len()
+				var c = 0
+				for c < cols {
+					if c > 0 {
+						*(outPtr + w) = delim
+						w += 1
+					}
+					let f = row[c]
+					let flen = f.Len()
+					fixed (f) {
+						w = WriteFormattedFieldPtr(outPtr, w, f.AsPtr(), flen, cols, r, c, delim, b'"', 0 as U8, comment)
+					}
+					c += 1
+				}
+				if useCrLf {
+					*(outPtr + w) = b'\r'
+					*(outPtr + w + 1) = b'\n'
+					w += 2
+				} else {
+					*(outPtr + w) = b'\n'
+					w += 1
+				}
+				r += 1
 			}
-			AppendFormattedField(out, row[c], cols, r, c, delim, comment)
-			c += 1
 		}
-		AppendLineEnding(out, useCrLf)
-		r += 1
 	}
+	// SAFETY: `w <= startLen + worstNeed <= dst.Cap()` and all bytes in `startLen..w` were written.
+	unsafe dst.SetLen(w)
+	.Ok(w - startLen)
+}
+
+/// Serializes rows of string fields into CSV or TSV text according to `opts`.
+pub fun FormatWith(rows: List[List[String]], opts: Options) -> String ! CsvError {
+	var out = List[U8].New()
+	_ = try FormatInto(rows, opts, var out)
 	.Ok(String.FromBytes(out))
 }
 
@@ -671,7 +708,7 @@ pub fun FormatRecordsWith(headers: List[String], rows: List[Map[String, String]]
 		if c > 0 {
 			out.Push(delim)
 		}
-		AppendFormattedField(out, headers[c], cols, 0, c, delim, comment)
+		AppendFormattedSliceFast(out, headers[c].Bytes(), cols, 0, c, delim, b'"', 0 as U8, comment)
 		c += 1
 	}
 	AppendLineEnding(out, useCrLf)
@@ -683,7 +720,17 @@ pub fun FormatRecordsWith(headers: List[String], rows: List[Map[String, String]]
 			if hc > 0 {
 				out.Push(delim)
 			}
-			AppendFormattedField(out, rec.GetOr(headers[hc], ""), cols, r + 1, hc, delim, comment)
+			AppendFormattedSliceFast(
+				out,
+				rec.GetOr(headers[hc], "").Bytes(),
+				cols,
+				r + 1,
+				hc,
+				delim,
+				b'"',
+				0 as U8,
+				comment,
+			)
 			hc += 1
 		}
 		AppendLineEnding(out, useCrLf)
