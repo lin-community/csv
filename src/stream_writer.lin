@@ -1,0 +1,284 @@
+//! Streaming buffered CSV `Writer` supporting configurable `CsvDialect` and chunked `Flush()`.
+
+import core.mem
+
+@NoGC
+fun DialectFieldNeedsQuotes(field: String, colCount: I64, rowIdx: I64, colIdx: I64, dialect: CsvDialect) -> Bool {
+	let flen = field.Len()
+	if flen == 0 {
+		return colCount == 1
+	}
+	fixed (field) {
+		// SAFETY: `field` is pinned with `flen` readable bytes.
+		unsafe FieldBytesNeedQuotesPtr(
+			field.AsPtr(),
+			flen,
+			colCount,
+			rowIdx,
+			colIdx,
+			dialect.delimiter,
+			dialect.quote,
+			dialect.escape,
+			dialect.comment,
+		)
+	}
+}
+
+fun AppendDialectField(buf: List[U8], field: String, colCount: I64, rowIdx: I64, colIdx: I64, dialect: CsvDialect) {
+	AppendFormattedSliceFast(
+		buf,
+		field.Bytes(),
+		colCount,
+		rowIdx,
+		colIdx,
+		dialect.delimiter,
+		dialect.quote,
+		dialect.escape,
+		dialect.comment,
+	)
+}
+
+/// Streaming buffered CSV writer supporting configurable `CsvDialect` and chunked `Flush()`.
+pub struct Writer {
+	dialect: CsvDialect
+	buf: List[U8]
+	expectedCols: I64
+	rowsWritten: I64
+}
+
+def Writer {
+	/// Creates a streaming `Writer` configured with `dialect`.
+	pub fun New(dialect: CsvDialect) -> Writer ! CsvError {
+		Writer.WithCapacity(dialect, 256)
+	}
+
+	/// Creates a streaming `Writer` configured with `dialect` and pre-allocated buffer capacity.
+	pub fun WithCapacity(dialect: CsvDialect, capBytes: I64) -> Writer ! CsvError {
+		try dialect.Validate()
+		let cap = if capBytes > 0 { capBytes } else { 0 }
+		.Ok(Writer{
+			dialect: dialect
+			buf: List[U8].WithCapacity(cap)
+			expectedCols: -1
+			rowsWritten: 0
+		})
+	}
+
+	/// Creates a streaming `Writer` using `CsvDialect.Default()`.
+	pub fun Default() -> Writer {
+		Writer{
+			dialect: CsvDialect.Default()
+			buf: List[U8].WithCapacity(256)
+			expectedCols: -1
+			rowsWritten: 0
+		}
+	}
+
+	/// Validates unique header names and writes them as the header row.
+	pub fun WriteHeader(var self, headers: List[String]) -> Unit ! CsvError {
+		_ = try ValidateUniqueHeaders(headers)
+		self.WriteRow(headers)
+	}
+
+	/// Appends a single row of fields to the stream buffer according to `self.dialect`.
+	pub fun WriteRow(var self, fields: List[String]) -> Unit ! CsvError {
+		let cols = fields.Len()
+		if cols == 0 {
+			return .Err(CsvError.New(.InvalidInput, "csv: cannot format row with zero fields at row " + self.rowsWritten.ToString()))
+		}
+		if !self.dialect.allowVariableFields {
+			if self.expectedCols < 0 {
+				self.expectedCols = cols
+			} else if cols != self.expectedCols {
+				let msg = "csv: inconsistent field count at row " + self.rowsWritten.ToString() +
+					": expected " + self.expectedCols.ToString() + ", got " + cols.ToString()
+				return .Err(CsvError.New(.InvalidInput, msg))
+			}
+		}
+		let rowIdx = self.rowsWritten
+		let d = self.dialect
+		let delim = d.delimiter
+		let quote = d.quote
+		let esc = d.escape
+		let comment = d.comment
+		var rowMaxBytes: I64 = cols + 2
+		var c: I64 = 0
+		for c < cols {
+			rowMaxBytes += fields[c].Len() * 2 + 2
+			c += 1
+		}
+		let curLen = self.buf.Len()
+		if self.buf.Cap() - curLen < rowMaxBytes {
+			self.buf.Reserve(rowMaxBytes)
+		}
+		var w = curLen
+		let dst = self.buf
+		fixed (dst) {
+			// SAFETY: `dst` has at least `rowMaxBytes` spare bytes after `curLen`; each field is pinned during write.
+			unsafe {
+				let outPtr = dst.AsPtr()
+				c = 0
+				for c < cols {
+					if c > 0 {
+						*(outPtr + w) = delim
+						w += 1
+					}
+					let f = fields[c]
+					let flen = f.Len()
+					fixed (f) {
+						w = WriteFormattedFieldPtr(outPtr, w, f.AsPtr(), flen, cols, rowIdx, c, delim, quote, esc, comment)
+					}
+					c += 1
+				}
+				if d.useCrLf {
+					*(outPtr + w) = b'\r'
+					*(outPtr + w + 1) = b'\n'
+					w += 2
+				} else {
+					*(outPtr + w) = b'\n'
+					w += 1
+				}
+			}
+		}
+		// SAFETY: `w <= curLen + rowMaxBytes <= dst.Cap()` and all bytes in `curLen..w` were written.
+		unsafe dst.SetLen(w)
+		self.rowsWritten += 1
+		.Ok(.())
+	}
+
+	/// Appends a single row of raw `Slice[U8]` fields to the stream buffer with zero `String` conversions.
+	pub fun WriteRowBytes(var self, fields: Slice[Slice[U8]]) -> Unit ! CsvError {
+		let cols = fields.Len()
+		if cols == 0 {
+			return .Err(CsvError.New(.InvalidInput, "csv: cannot format row with zero fields at row " + self.rowsWritten.ToString()))
+		}
+		if !self.dialect.allowVariableFields {
+			if self.expectedCols < 0 {
+				self.expectedCols = cols
+			} else if cols != self.expectedCols {
+				let msg = "csv: inconsistent field count at row " + self.rowsWritten.ToString() +
+					": expected " + self.expectedCols.ToString() + ", got " + cols.ToString()
+				return .Err(CsvError.New(.InvalidInput, msg))
+			}
+		}
+		let rowIdx = self.rowsWritten
+		let d = self.dialect
+		let delim = d.delimiter
+		let quote = d.quote
+		let esc = d.escape
+		let comment = d.comment
+		var rowMaxBytes: I64 = cols + 2
+		var c: I64 = 0
+		for c < cols {
+			rowMaxBytes += fields[c].Len() * 2 + 2
+			c += 1
+		}
+		let curLen = self.buf.Len()
+		if self.buf.Cap() - curLen < rowMaxBytes {
+			self.buf.Reserve(rowMaxBytes)
+		}
+		var w = curLen
+		let dst = self.buf
+		fixed (dst) {
+			// SAFETY: `dst` has at least `rowMaxBytes` spare bytes after `curLen`; each slice is pinned during write.
+			unsafe {
+				let outPtr = dst.AsPtr()
+				c = 0
+				for c < cols {
+					if c > 0 {
+						*(outPtr + w) = delim
+						w += 1
+					}
+					let f = fields[c]
+					let flen = f.Len()
+					fixed (f) {
+						w = WriteFormattedFieldPtr(outPtr, w, f.AsPtr(), flen, cols, rowIdx, c, delim, quote, esc, comment)
+					}
+					c += 1
+				}
+				if d.useCrLf {
+					*(outPtr + w) = b'\r'
+					*(outPtr + w + 1) = b'\n'
+					w += 2
+				} else {
+					*(outPtr + w) = b'\n'
+					w += 1
+				}
+			}
+		}
+		// SAFETY: `w <= curLen + rowMaxBytes <= dst.Cap()` and all bytes in `curLen..w` were written.
+		unsafe dst.SetLen(w)
+		self.rowsWritten += 1
+		.Ok(.())
+	}
+
+	/// Appends all rows in `rows` sequentially.
+	pub fun WriteRows(var self, rows: List[List[String]]) -> Unit ! CsvError {
+		var i: I64 = 0
+		for i < rows.Len() {
+			try self.WriteRow(rows[i])
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Appends a typed `Row`'s underlying fields.
+	pub fun WriteTypedRow(var self, row: Row) -> Unit ! CsvError {
+		self.WriteRow(row.Fields())
+	}
+
+	/// Returns the total number of rows written so far.
+	pub fun RowCount(self) -> I64 {
+		self.rowsWritten
+	}
+
+	/// Returns the number of buffered bytes pending `Flush()`.
+	pub fun Len(self) -> I64 {
+		self.buf.Len()
+	}
+
+	/// Returns a zero-copy `Slice[U8]` view of currently buffered output (valid until next mutation).
+	pub fun Bytes(self) -> Slice[U8] {
+		self.buf.AsSlice()
+	}
+
+	/// Returns a non-destructive `String` snapshot of currently buffered output.
+	pub fun String(self) -> String {
+		String.FromBytes(self.buf)
+	}
+
+	/// Returns the currently buffered CSV output and clears the internal buffer for the next chunk.
+	pub fun Flush(var self) -> String {
+		let out = String.FromBytes(self.buf)
+		self.buf.Clear()
+		out
+	}
+
+	/// Appends currently buffered CSV bytes directly into `dst`, clears the internal buffer, and returns bytes copied.
+	pub fun FlushInto(var self, var dst: List[U8]) -> I64 {
+		let n = self.buf.Len()
+		if n == 0 {
+			return 0
+		}
+		let base = dst.Len()
+		if dst.Cap() - base < n {
+			dst.Reserve(n)
+		}
+		let src = self.buf
+		fixed (src, dst) {
+			// SAFETY: `src` has `n` readable bytes and `dst` has `n` writable bytes at `base`.
+			unsafe mem.Copy(dst.AsPtr() + base, src.AsPtr(), n)
+		}
+		// SAFETY: `base + n <= dst.Cap()` and all `n` bytes were copied.
+		unsafe dst.SetLen(base + n)
+		self.buf.Clear()
+		n
+	}
+
+	/// Clears the buffer and resets row/column tracking so the writer can be reused for a new stream.
+	pub fun Clear(var self) {
+		self.buf.Clear()
+		self.expectedCols = -1
+		self.rowsWritten = 0
+	}
+}

@@ -1,0 +1,536 @@
+//! Zero-alloc streaming `Slice[U8]` CSV `ByteReader`.
+
+/// Zero-alloc streaming `Slice[U8]` CSV reader.
+///
+/// Unescaped fields borrow directly from the input `Slice[U8]`; escaped fields borrow from the
+/// reader's reusable per-row `escapeArena` (valid until the next `ReadRowInto` call).
+pub struct ByteReader {
+	data: Slice[U8]
+	dialect: CsvDialect
+	pos: I64
+	line: I64
+	col: I64
+	expectedFields: I64
+	rowsRead: I64
+	escapeArena: List[U8]
+	escFieldIdx: List[I64]
+	escStart: List[I64]
+	escEnd: List[I64]
+}
+
+def ByteReader {
+	/// Creates a zero-alloc streaming `ByteReader` over `data` using `dialect`.
+	pub fun New(data: Slice[U8], dialect: CsvDialect) -> ByteReader ! CsvError {
+		try dialect.Validate()
+		let startPos: I64 = if HasUtf8BomSlice(data) {
+			UTF8_BOM_LEN
+		} else {
+			0
+		}
+		.Ok(ByteReader{
+			data: data
+			dialect: dialect
+			pos: startPos
+			line: 1
+			col: 1
+			expectedFields: -1
+			rowsRead: 0
+			escapeArena: List[U8].WithCapacity(1024)
+			escFieldIdx: List[I64].WithCapacity(8)
+			escStart: List[I64].WithCapacity(8)
+			escEnd: List[I64].WithCapacity(8)
+		})
+	}
+
+	/// Creates a zero-alloc streaming `ByteReader` over `data` using `CsvDialect.Default()`.
+	pub fun Default(data: Slice[U8]) -> ByteReader ! CsvError {
+		ByteReader.New(data, CsvDialect.Default())
+	}
+
+	/// Returns the 1-based line number of the reader's current cursor.
+	pub fun Line(self) -> I64 {
+		self.line
+	}
+
+	/// Returns the total number of non-empty, non-comment rows yielded so far.
+	pub fun RowCount(self) -> I64 {
+		self.rowsRead
+	}
+
+	/// Reads the next CSV record directly into caller-provided `out` as `Slice[U8]` views.
+	/// Returns `true` if a row was read or `false` at EOF. Returned slices are valid until the next call.
+	pub fun ReadRowInto(var self, out: List[Slice[U8]]) -> Bool ! CsvError {
+		out.Clear()
+		self.escapeArena.Clear()
+		let data = self.data
+		let n = data.Len()
+		let d = self.dialect
+		let delim = d.delimiter
+		let quote = d.quote
+		let escape = d.escape
+		let useBackslashEscape = escape != 0 as U8 && escape != quote
+		let comment = d.comment
+		let maxFields = d.maxFieldsPerRow
+		let maxFieldBytes = d.maxFieldBytes
+		let maxRecordBytes = d.maxRecordBytes
+		let hasLimits = maxFieldBytes > 0 || maxRecordBytes > 0
+		var pos = self.pos
+		var line = self.line
+		var col = self.col
+		let arenaCapBefore = self.escapeArena.Cap()
+		var escCount: I64 = 0
+
+		fixed (data) {
+			// SAFETY: `data` is pinned via `fixed`; all pointer reads stay within `[0, n)`.
+			unsafe {
+				let ip = data.AsPtr()
+
+				for pos < n {
+					let b0 = *(ip + pos)
+					if b0 == b'\n' {
+						pos += 1
+						line += 1
+						col = 1
+						continue
+					}
+					if b0 == b'\r' && n - pos >= 2 && *(ip + pos + 1) == b'\n' {
+						pos += 2
+						line += 1
+						col = 1
+						continue
+					}
+					if comment != 0 as U8 && b0 == comment {
+						pos += 1
+						col += 1
+						for pos < n {
+							let hit = ScanLineEndPtr(ip, pos, n)
+							col += hit - pos
+							pos = hit
+							if pos >= n {
+								break
+							}
+							let cb = *(ip + pos)
+							if cb == b'\n' {
+								pos += 1
+								line += 1
+								col = 1
+								break
+							}
+							if cb == b'\r' && n - pos >= 2 && *(ip + pos + 1) == b'\n' {
+								pos += 2
+								line += 1
+								col = 1
+								break
+							}
+							pos += 1
+							col += 1
+						}
+						continue
+					}
+					break
+				}
+
+				if pos >= n {
+					self.pos = pos
+					self.line = line
+					self.col = col
+					return .Ok(false)
+				}
+
+				let recordLine = line
+				var recordBytes: I64 = 0
+				var recordDone = false
+				for !recordDone {
+					if maxFields > 0 && out.Len() >= maxFields {
+						self.pos = pos
+						self.line = line
+						self.col = col
+						return .Err(CsvError.New(.Parse, "csv: row at line " + recordLine.ToString() + " exceeds maxFieldsPerRow"))
+					}
+
+					if d.trimLeadingSpace || d.trimFields {
+						for pos < n {
+							let sp = *(ip + pos)
+							if (sp == b' ' || sp == b'\t') && sp != delim {
+								pos += 1
+								col += 1
+							} else {
+								break
+							}
+						}
+					}
+
+					if pos < n && *(ip + pos) == quote {
+						let quoteLine = line
+						let quoteCol = col
+						pos += 1
+						col += 1
+						let contentStart = pos
+						var segStart = pos
+						let arenaStart = self.escapeArena.Len()
+						var hasEscaped = false
+						var closed = false
+						var closeEnd = pos
+
+						for pos < n {
+							let scanLim = if hasLimits {
+								let curBase = if hasEscaped {
+									self.escapeArena.Len() - arenaStart + (pos - segStart)
+								} else {
+									pos - contentStart
+								}
+								ComputeScanLimit(pos, n, curBase, recordBytes, maxFieldBytes, maxRecordBytes)
+							} else {
+								n
+							}
+							let hit = ScanQuotedPtr(ip, pos, scanLim, quote, escape, useBackslashEscape)
+							col += hit - pos
+							pos = hit
+							if hasLimits {
+								let curLen = if hasEscaped {
+									self.escapeArena.Len() - arenaStart + (pos - segStart)
+								} else {
+									pos - contentStart
+								}
+								if maxFieldBytes > 0 && curLen > maxFieldBytes {
+									self.pos = pos
+									self.line = line
+									self.col = col
+									return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+								}
+								if maxRecordBytes > 0 && recordBytes + curLen > maxRecordBytes {
+									self.pos = pos
+									self.line = line
+									self.col = col
+									return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+								}
+							}
+							if pos >= n {
+								break
+							}
+							let qb = *(ip + pos)
+							if useBackslashEscape && qb == escape {
+								let escPos = pos
+								if n - pos < 2 {
+									self.pos = pos
+									self.line = line
+									self.col = col
+									let msg = "csv: dangling escape in quoted field starting at line " +
+										quoteLine.ToString() + ", column " + quoteCol.ToString()
+									return .Err(CsvError.New(.Parse, msg))
+								}
+								let segLen = escPos - segStart
+								let nextLen = (if hasEscaped {
+									self.escapeArena.Len() - arenaStart
+								} else {
+									0
+								}) + segLen + 1
+								if maxFieldBytes > 0 && nextLen > maxFieldBytes {
+									self.pos = pos
+									self.line = line
+									self.col = col
+									return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+								}
+								if maxRecordBytes > 0 && recordBytes + nextLen > maxRecordBytes {
+									self.pos = pos
+									self.line = line
+									self.col = col
+									return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+								}
+								hasEscaped = true
+								if segLen > 0 {
+									self.escapeArena.AppendSlice(data[segStart..escPos])
+								}
+								let nextByte = *(ip + pos + 1)
+								self.escapeArena.Push(nextByte)
+								pos += 2
+								if nextByte == b'\n' {
+									line += 1
+									col = 1
+								} else {
+									col += 2
+								}
+								segStart = pos
+							} else if qb == quote {
+								let quotePos = pos
+								pos += 1
+								col += 1
+								if !useBackslashEscape && pos < n && *(ip + pos) == quote {
+									let segLen = quotePos - segStart
+									let nextLen = (if hasEscaped {
+										self.escapeArena.Len() - arenaStart
+									} else {
+										0
+									}) + segLen + 1
+									if maxFieldBytes > 0 && nextLen > maxFieldBytes {
+										self.pos = pos
+										self.line = line
+										self.col = col
+										return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+									}
+									if maxRecordBytes > 0 && recordBytes + nextLen > maxRecordBytes {
+										self.pos = pos
+										self.line = line
+										self.col = col
+										return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+									}
+									hasEscaped = true
+									if segLen > 0 {
+										self.escapeArena.AppendSlice(data[segStart..quotePos])
+									}
+									self.escapeArena.Push(quote)
+									pos += 1
+									col += 1
+									segStart = pos
+								} else {
+									closeEnd = quotePos
+									closed = true
+									break
+								}
+							} else if qb == b'\r' && n - pos >= 2 && *(ip + pos + 1) == b'\n' {
+								pos += 2
+								line += 1
+								col = 1
+								if hasLimits {
+									let curLen = if hasEscaped {
+										self.escapeArena.Len() - arenaStart + (pos - segStart)
+									} else {
+										pos - contentStart
+									}
+									if maxFieldBytes > 0 && curLen > maxFieldBytes {
+										self.pos = pos
+										self.line = line
+										self.col = col
+										return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+									}
+									if maxRecordBytes > 0 && recordBytes + curLen > maxRecordBytes {
+										self.pos = pos
+										self.line = line
+										self.col = col
+										return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+									}
+								}
+							} else if qb == b'\n' {
+								pos += 1
+								line += 1
+								col = 1
+								if hasLimits {
+									let curLen = if hasEscaped {
+										self.escapeArena.Len() - arenaStart + (pos - segStart)
+									} else {
+										pos - contentStart
+									}
+									if maxFieldBytes > 0 && curLen > maxFieldBytes {
+										self.pos = pos
+										self.line = line
+										self.col = col
+										return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+									}
+									if maxRecordBytes > 0 && recordBytes + curLen > maxRecordBytes {
+										self.pos = pos
+										self.line = line
+										self.col = col
+										return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+									}
+								}
+							} else {
+								pos += 1
+								col += 1
+							}
+						}
+
+						if !closed {
+							self.pos = pos
+							self.line = line
+							self.col = col
+							let msg = "csv: unclosed quoted field starting at line " +
+								quoteLine.ToString() + ", column " + quoteCol.ToString() +
+								" (unexpected EOF at line " + line.ToString() + ", column " +
+								col.ToString() + ")"
+							return .Err(CsvError.New(.Parse, msg))
+						}
+
+						if hasEscaped {
+							let tailLen = closeEnd - segStart
+							let finalLen = self.escapeArena.Len() - arenaStart + tailLen
+							if maxFieldBytes > 0 && finalLen > maxFieldBytes {
+								self.pos = pos
+								self.line = line
+								self.col = col
+								return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+							}
+							if maxRecordBytes > 0 && recordBytes + finalLen > maxRecordBytes {
+								self.pos = pos
+								self.line = line
+								self.col = col
+								return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+							}
+							if tailLen > 0 {
+								self.escapeArena.AppendSlice(data[segStart..closeEnd])
+							}
+							recordBytes += finalLen
+							let arenaEnd = self.escapeArena.Len()
+							if escCount == 0 {
+								self.escFieldIdx.Clear()
+								self.escStart.Clear()
+								self.escEnd.Clear()
+							}
+							self.escFieldIdx.Push(out.Len())
+							self.escStart.Push(arenaStart)
+							self.escEnd.Push(arenaEnd)
+							escCount += 1
+							out.Push(self.escapeArena.AsSlice()[arenaStart..arenaEnd])
+						} else {
+							let flen = closeEnd - contentStart
+							if maxFieldBytes > 0 && flen > maxFieldBytes {
+								self.pos = pos
+								self.line = line
+								self.col = col
+								return .Err(CsvError.New(.Parse, "csv: quoted field exceeds maxFieldBytes"))
+							}
+							if maxRecordBytes > 0 && recordBytes + flen > maxRecordBytes {
+								self.pos = pos
+								self.line = line
+								self.col = col
+								return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+							}
+							recordBytes += flen
+							out.Push(data[contentStart..closeEnd])
+						}
+
+						if d.trimFields {
+							for pos < n {
+								let sp = *(ip + pos)
+								if (sp == b' ' || sp == b'\t') && sp != delim {
+									pos += 1
+									col += 1
+								} else {
+									break
+								}
+							}
+						}
+
+						if pos >= n {
+							recordDone = true
+						} else if *(ip + pos) == delim {
+							pos += 1
+							col += 1
+						} else if *(ip + pos) == b'\n' {
+							pos += 1
+							line += 1
+							col = 1
+							recordDone = true
+						} else if *(ip + pos) == b'\r' && n - pos >= 2 && *(ip + pos + 1) == b'\n' {
+							pos += 2
+							line += 1
+							col = 1
+							recordDone = true
+						} else {
+							self.pos = pos
+							self.line = line
+							self.col = col
+							let msg = "csv: unexpected character after closing quote at line " +
+								line.ToString() + ", column " + col.ToString()
+							return .Err(CsvError.New(.Parse, msg))
+						}
+					} else {
+						let start = pos
+						let scanLim = if hasLimits {
+							ComputeScanLimit(start, n, 0, recordBytes, maxFieldBytes, maxRecordBytes)
+						} else {
+							n
+						}
+						pos = ScanUnquotedPtr(ip, start, scanLim, delim, quote, !d.lazyQuotes)
+						let endPos = pos
+						let rawLen = endPos - start
+						col += rawLen
+						if maxFieldBytes > 0 && rawLen > maxFieldBytes {
+							self.pos = pos
+							self.line = line
+							self.col = col
+							return .Err(CsvError.New(.Parse, "csv: field exceeds maxFieldBytes"))
+						}
+						if maxRecordBytes > 0 && recordBytes + rawLen > maxRecordBytes {
+							self.pos = pos
+							self.line = line
+							self.col = col
+							return .Err(CsvError.New(.Parse, "csv: record exceeds maxRecordBytes"))
+						}
+						var fs = start
+						var fe = endPos
+						if d.trimFields {
+							let r = TrimUnquotedRangePtr(ip, start, endPos, delim)
+							fs = r.0
+							fe = r.1
+						}
+						recordBytes += fe - fs
+						out.Push(data[fs..fe])
+
+						if pos >= n {
+							recordDone = true
+						} else {
+							let ub = *(ip + pos)
+							if ub == delim {
+								pos += 1
+								col += 1
+							} else if ub == b'\n' {
+								pos += 1
+								line += 1
+								col = 1
+								recordDone = true
+							} else if ub == b'\r' && n - pos >= 2 && *(ip + pos + 1) == b'\n' {
+								pos += 2
+								line += 1
+								col = 1
+								recordDone = true
+							} else if !d.lazyQuotes && ub == quote {
+								self.pos = pos
+								self.line = line
+								self.col = col
+								let msg = "csv: stray quote in unquoted field at line " +
+									line.ToString() + ", column " + col.ToString()
+								return .Err(CsvError.New(.Parse, msg))
+							} else {
+								self.pos = pos
+								self.line = line
+								self.col = col
+								let msg = "csv: bare carriage return outside quoted field at line " +
+									line.ToString() + ", column " + col.ToString()
+								return .Err(CsvError.New(.Parse, msg))
+							}
+						}
+					}
+				}
+
+				self.pos = pos
+				self.line = line
+				self.col = col
+
+				if !d.allowVariableFields {
+					if self.expectedFields < 0 {
+						self.expectedFields = out.Len()
+					} else if out.Len() != self.expectedFields {
+						let msg = "csv: wrong number of fields at line " + recordLine.ToString() +
+							": expected " + self.expectedFields.ToString() + ", got " +
+							out.Len().ToString()
+						return .Err(CsvError.New(.Parse, msg))
+					}
+				}
+			}
+		}
+
+		// If escapeArena reallocated during this row, refresh any escaped slices so none dangle.
+		if escCount > 0 && self.escapeArena.Cap() != arenaCapBefore {
+			let arenaSlice = self.escapeArena.AsSlice()
+			var k: I64 = 0
+			for k < escCount {
+				let idx = self.escFieldIdx[k]
+				out.Set(idx, arenaSlice[self.escStart[k]..self.escEnd[k]])
+				k += 1
+			}
+		}
+
+		self.rowsRead += 1
+		.Ok(true)
+	}
+}

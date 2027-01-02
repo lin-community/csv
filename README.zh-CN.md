@@ -19,7 +19,7 @@
 
 ```toml
 [dependencies]
-"lin-community/csv" = "0.2.3"
+"lin-community/csv" = "0.2.5"
 ```
 
 ```bash
@@ -52,26 +52,20 @@ pub fun Main() -> I64 {
 
 ## 性能基准（Performance Benchmarks）
 
-使用官方 `Lin 0.22.0-rc.1`（`--opt speed`）在 Apple M6（`aarch64-macos`）实测：
+使用官方 `Lin 0.22.0`（`--opt speed`，`aarch64-macos`，`v0.2.5`）实测：
 
 ```bash
-lin bench --opt speed . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-| 基准 | `0.2.2` 基线 | `0.2.3` SIMD + `@NoGC` | 加速比 | allocs/op |
+| 基准 | Median | Throughput | B/op | allocs/op |
 |---|---:|---:|---:|---:|
-| `BenchCsvStreamNextInto1k` | 269.9 µs (115.6 MB/s) | **183.7 µs (169.8 MB/s)** | **1.47×** | **0** |
-| `BenchCsvFormat1kPlain` | 246.6 µs (126.5 MB/s) | **111.7 µs (279.2 MB/s)** | **2.21×** | 4 |
-| `BenchCsvStreamWrite1k` | 307.2 µs (101.5 MB/s) | **157.7 µs (197.8 MB/s)** | **1.95×** | 4 |
-| `format_512_rows` | 185.8 µs (144.1 MB/s) | **85.1 µs (314.7 MB/s)** | **2.18×** | 4 |
-
-1 MiB 混合引号/非引号 CSV 吞吐对比（Apple M6，`Lin 0.22.0-rc.1 --opt speed` vs `Go 1.27.5` / `Python 3.15.2`）：
-
-| 1 MiB 混合 CSV 负载 | Lin `0.2.2` | Lin `0.2.3` | Python `3.15` (`csv`) | Go `1.27.5` (`encoding/csv`) |
-|---|---:|---:|---:|---:|
-| 流式读取（`Reader.NextInto`） | 8.51 ms (117.4 MB/s) | **4.95 ms (201.6 MB/s, 1.72×)** | 4.07 ms (245.6 MB/s) | 0.83 ms (1,199.3 MB/s) |
-| 零分配切片流（`ByteReader.ReadRowInto`） | — | **4.83 ms (206.7 MB/s)** | — | — |
-| 序列化（`FormatInto`） | 4.51 ms (221.6 MB/s) | **2.09 ms (477.5 MB/s, 2.16×)** | 5.51 ms (181.5 MB/s) | 1.01 ms (991.4 MB/s) |
+| `BenchCsvStreamNextInto1k` | `222.3 us` | `140.3 MB/s` | `0 B` | `0` |
+| `BenchCsvFormat1kPlain` | `167.1 us` | `186.6 MB/s` | `160.0 KB` | `4` |
+| `BenchCsvStreamWrite1k` | `183.7 us` | `169.8 MB/s` | `127.8 KB` | `4` |
+| `BenchCsvParse1kPlain` | `408.7 us` | `76.3 MB/s` | `142.6 KB` | `2027` |
+| `BenchCsvParse1kQuoted` | `756.2 us` | `68.0 MB/s` | `136.7 KB` | `3069` |
+| `format_512_rows` | `109.9 us` | `243.6 MB/s` | `91.5 KB` | `4` |
 
 ## 许可证
 

@@ -1,0 +1,267 @@
+//! CSV/TSV formatting and header-mapped record codec (`Format`, `FormatInto`, `ParseRecords`, `FormatRecords`).
+
+@NoGC
+fun FieldNeedsQuotes(field: String, colCount: I64, rowIdx: I64, colIdx: I64, delim: U8, comment: U8) -> Bool {
+	let flen = field.Len()
+	if flen == 0 {
+		return colCount == 1
+	}
+	fixed (field) {
+		// SAFETY: `field` is pinned via `fixed` and has `flen` readable bytes.
+		unsafe FieldBytesNeedQuotesPtr(field.AsPtr(), flen, colCount, rowIdx, colIdx, delim, b'"', 0 as U8, comment)
+	}
+}
+
+fun AppendFormattedField(
+	buf: List[U8],
+	field: String,
+	colCount: I64,
+	rowIdx: I64,
+	colIdx: I64,
+	delim: U8,
+	comment: U8,
+) {
+	AppendFormattedSliceFast(buf, field.Bytes(), colCount, rowIdx, colIdx, delim, b'"', 0 as U8, comment)
+}
+
+@NoGC
+fun FormattedFieldLen(field: String, colCount: I64, rowIdx: I64, colIdx: I64, delim: U8, comment: U8) -> I64 {
+	let flen = field.Len()
+	if !FieldNeedsQuotes(field, colCount, rowIdx, colIdx, delim, comment) {
+		return flen
+	}
+	var outLen = flen + 2
+	fixed (field) {
+		// SAFETY: `field` is pinned with `flen` readable bytes.
+		unsafe {
+			let fp = field.AsPtr()
+			var p: I64 = 0
+			for p < flen {
+				let hit = ScanQuoteEscPtr(fp, p, flen, b'"', 0 as U8, false)
+				if hit < flen {
+					outLen += 1
+					p = hit + 1
+				} else {
+					break
+				}
+			}
+		}
+	}
+	outLen
+}
+
+fun AppendLineEnding(buf: List[U8], useCrLf: Bool) {
+	if useCrLf {
+		buf.Push(b'\r')
+		buf.Push(b'\n')
+	} else {
+		buf.Push(b'\n')
+	}
+}
+
+/// Serializes rows of string fields into RFC 4180 CSV text using default options.
+pub fun Format(rows: List[List[String]]) -> String ! CsvError {
+	FormatWith(rows, Options{})
+}
+
+/// Serializes rows of string fields into caller-owned `dst` according to `opts`, returning bytes appended.
+pub fun FormatInto(rows: List[List[String]], opts: Options, var dst: List[U8]) -> I64 ! CsvError {
+	_ = try ValidateOptions(opts)
+	let rowCount = rows.Len()
+	if rowCount == 0 {
+		return .Ok(0)
+	}
+	var expectedCols: I64 = -1
+	var totalBytes: I64 = 0
+	var totalFields: I64 = 0
+	var r = 0
+	for r < rowCount {
+		let row = rows[r]
+		let cols = row.Len()
+		if cols == 0 {
+			return .Err(CsvError.New(.InvalidInput, "csv: cannot format row with zero fields at row " + r.ToString()))
+		}
+		if !opts.allowVariableFields {
+			if expectedCols < 0 {
+				expectedCols = cols
+			} else if cols != expectedCols {
+				let msg = "csv: inconsistent field count at row " + r.ToString() + ": expected " +
+					expectedCols.ToString() + ", got " + cols.ToString()
+				return .Err(CsvError.New(.InvalidInput, msg))
+			}
+		}
+		totalFields += cols
+		var c = 0
+		for c < cols {
+			totalBytes += row[c].Len()
+			c += 1
+		}
+		r += 1
+	}
+	let startLen = dst.Len()
+	// Reserve worst-case upper bound once so the entire document writes in ONE `fixed (dst)` block!
+	let worstNeed = totalBytes * 2 + totalFields * 3 + rowCount * 2 + 16
+	if dst.Cap() - startLen < worstNeed {
+		dst.Reserve(worstNeed)
+	}
+	let delim = opts.delimiter
+	let comment = opts.comment
+	let useCrLf = opts.useCrLf
+	var w = startLen
+	fixed (dst) {
+		// SAFETY: `dst` has at least `worstNeed` spare bytes after `startLen`, exceeding max formatted output.
+		unsafe {
+			let outPtr = dst.AsPtr()
+			r = 0
+			for r < rowCount {
+				let row = rows[r]
+				let cols = row.Len()
+				var c = 0
+				for c < cols {
+					if c > 0 {
+						*(outPtr + w) = delim
+						w += 1
+					}
+					let f = row[c]
+					let flen = f.Len()
+					fixed (f) {
+						w = WriteFormattedFieldPtr(outPtr, w, f.AsPtr(), flen, cols, r, c, delim, b'"', 0 as U8, comment)
+					}
+					c += 1
+				}
+				if useCrLf {
+					*(outPtr + w) = b'\r'
+					*(outPtr + w + 1) = b'\n'
+					w += 2
+				} else {
+					*(outPtr + w) = b'\n'
+					w += 1
+				}
+				r += 1
+			}
+		}
+	}
+	// SAFETY: `w <= startLen + worstNeed <= dst.Cap()` and all bytes in `startLen..w` were written.
+	unsafe dst.SetLen(w)
+	.Ok(w - startLen)
+}
+
+/// Serializes rows of string fields into CSV or TSV text according to `opts`.
+pub fun FormatWith(rows: List[List[String]], opts: Options) -> String ! CsvError {
+	var out = List[U8].New()
+	_ = try FormatInto(rows, opts, var out)
+	.Ok(String.FromBytes(out))
+}
+
+/// Parses CSV text whose first non-empty row is a header into a `RecordTable` using default options.
+pub fun ParseRecords(input: String) -> RecordTable ! CsvError {
+	ParseRecordsWith(input, Options{})
+}
+
+/// Parses CSV or TSV text whose first non-comment row is a header into a `RecordTable` according to `opts`.
+pub fun ParseRecordsWith(input: String, opts: Options) -> RecordTable ! CsvError {
+	let raw = try ParseWith(input, opts)
+	if raw.Len() == 0 {
+		return .Ok(RecordTable{ headers: []; rows: [] })
+	}
+	let headers = raw[0]
+	_ = try ValidateUniqueHeaders(headers)
+	let colCount = headers.Len()
+	let outRows: List[Map[String, String]] = List[Map[String, String]].WithCapacity(raw.Len() - 1)
+	var r = 1
+	for r < raw.Len() {
+		let srcRow = raw[r]
+		if opts.allowVariableFields && srcRow.Len() > colCount {
+			let msg = "csv: record row " + r.ToString() + " has " + srcRow.Len().ToString() +
+				" fields, exceeding " + colCount.ToString() + " header columns"
+			return .Err(CsvError.New(.Parse, msg))
+		}
+		let rec: Map[String, String] = Map[String, String].WithCapacity(colCount)
+		var c = 0
+		for c < colCount {
+			let val = if c < srcRow.Len() { srcRow[c] } else { "" }
+			rec.Set(headers[c], val)
+			c += 1
+		}
+		outRows.Push(rec)
+		r += 1
+	}
+	.Ok(RecordTable{ headers: headers; rows: outRows })
+}
+
+/// Serializes `headers` and row maps into RFC 4180 CSV text using default options.
+pub fun FormatRecords(headers: List[String], rows: List[Map[String, String]]) -> String ! CsvError {
+	FormatRecordsWith(headers, rows, Options{})
+}
+
+/// Serializes `headers` and row maps into CSV or TSV text according to `opts`.
+pub fun FormatRecordsWith(headers: List[String], rows: List[Map[String, String]], opts: Options) -> String ! CsvError {
+	_ = try ValidateOptions(opts)
+	let cols = headers.Len()
+	if cols == 0 {
+		if rows.Len() == 0 {
+			return .Ok("")
+		}
+		return .Err(CsvError.New(.InvalidInput, "csv: cannot format non-empty records with empty headers"))
+	}
+	_ = try ValidateUniqueHeaders(headers)
+	let rowCount = rows.Len()
+	let lineEndLen: I64 = if opts.useCrLf { 2 } else { 1 }
+	let delim = opts.delimiter
+	let comment = opts.comment
+	let useCrLf = opts.useCrLf
+	var headerLen: I64 = cols - 1 + lineEndLen
+	var c = 0
+	for c < cols {
+		headerLen += FormattedFieldLen(headers[c], cols, 0, c, delim, comment)
+		c += 1
+	}
+	var rowEstimate: I64 = cols - 1 + lineEndLen
+	if rowCount > 0 {
+		let firstRec = rows[0]
+		c = 0
+		for c < cols {
+			rowEstimate += FormattedFieldLen(firstRec.GetOr(headers[c], ""), cols, 1, c, delim, comment)
+			c += 1
+		}
+	}
+	var capacity = headerLen + rowCount * (rowEstimate + 2) + 16
+	if capacity > 4194304 {
+		capacity = 4194304
+	}
+	let out = List[U8].WithCapacity(capacity)
+	c = 0
+	for c < cols {
+		if c > 0 {
+			out.Push(delim)
+		}
+		AppendFormattedSliceFast(out, headers[c].Bytes(), cols, 0, c, delim, b'"', 0 as U8, comment)
+		c += 1
+	}
+	AppendLineEnding(out, useCrLf)
+	var r = 0
+	for r < rowCount {
+		let rec = rows[r]
+		var hc = 0
+		for hc < cols {
+			if hc > 0 {
+				out.Push(delim)
+			}
+			AppendFormattedSliceFast(
+				out,
+				rec.GetOr(headers[hc], "").Bytes(),
+				cols,
+				r + 1,
+				hc,
+				delim,
+				b'"',
+				0 as U8,
+				comment,
+			)
+			hc += 1
+		}
+		AppendLineEnding(out, useCrLf)
+		r += 1
+	}
+	.Ok(String.FromBytes(out))
+}
